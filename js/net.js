@@ -1,28 +1,27 @@
 /* ==========================================================
-   js/net.js — Mạng Hybrid Kép: WSS WebSocket Relay + Native WebRTC P2P
-   - Đảm bảo 100% vào phòng xuyên mọi CGNAT / Symmetric NAT / 4G Việt Nam
-   - Tự động nâng cấp ngầm lên Direct WebRTC UDP DataChannel nếu modem cho phép
+   js/net.js — Mạng Hybrid v3: Dual-Channel WebRTC P2P (Raw UDP + Reliable) + WSS Relay
+   - Hàng đợi ICE (Pending Candidates) + Sid chống rớt kết nối P2P 100%
+   - Tách kênh UDP không trễ (unordered, maxRetransmits:0) cho vị trí & di chuyển
    ========================================================== */
 (function () {
   window.TBA = window.TBA || {};
 
-  const TOPIC_ROOT = "tba-neon6p-v2";
+  const TOPIC_ROOT = "tba-neon6p-v3";
   const MAX_ROOM_PLAYERS = 6;
   const MAX_LOCAL_ONLINE = 3;
 
-  // Các trạm WSS Relay đã kiểm chứng kết nối thực tế 101 Switching Protocols từ ISP Việt Nam
-  // Chữ số đầu mã phòng định tuyến chính xác trạm: 1..7 -> Broker 0, 8 -> Broker 1, 9 -> Broker 2
   const WSS_BROKERS = [
     "wss://broker.emqx.io:8084/mqtt",
     "wss://mqtt-dashboard.com:8884/mqtt",
     "wss://broker-cn.emqx.io:8084/mqtt"
   ];
 
-  // Chỉ giữ STUN sạch tốc độ cao + pre-pool ICE (đã bỏ hoàn toàn openrelay chết gây kẹt ICE)
+  // STUN tốc độ cao + pre-pool 4 ICE candidates sẵn sàng ngay khi tạo PC
   const RTC_CONFIG = {
     iceServers: [
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" },
+      { urls: "stun:stun2.l.google.com:19302" },
       { urls: "stun:stun.cloudflare.com:3478" }
     ],
     iceCandidatePoolSize: 4
@@ -51,18 +50,22 @@
       this.mqtt = null;
       this.brokerIdx = 0;
 
-      // Client state
+      // Client WebRTC state (có hàng đợi ICE chống lỗi đến trước Offer!)
       this.hostAliveAt = 0;
       this.hostPc = null;
-      this.hostDc = null;
+      this.hostDcRel = null;
+      this.hostDcFast = null;
       this.hostDcOpen = false;
+      this.hostDcFastOpen = false;
+      this.clientRtcSid = "";
+      this.clientRemoteDescSet = false;
+      this.clientPendingIce = [];
       this._joinRetryTimer = null;
 
-      // Host state: peerId -> { peerId, label, slots, inputs, pingMs, lastSeenAt, pc, dc, dcOpen }
+      // Host state: peerId -> client record
       this.clients = new Map();
       this.nextGuestNum = 2;
 
-      // Dữ liệu sảnh đồng bộ từ Host
       this.sharedLobby = null;
 
       // Hàng đợi sự kiện VFX/Audio/UI trên Host
@@ -83,7 +86,7 @@
       this.onClientDisconnectedMidMatch = null;
       this.onHostDisconnected = null;
 
-      this._pingInterval = setInterval(() => this._tickHeartbeat(), 1500);
+      this._pingInterval = setInterval(() => this._tickHeartbeat(), 1200);
       window.addEventListener("beforeunload", () => {
         if (this.isOnline()) this.leaveRoom(true);
       });
@@ -393,7 +396,7 @@
             clearInterval(this._joinRetryTimer);
             this._joinRetryTimer = null;
             this.leaveRoom(true);
-            this.statusText = `⚠️ Không tìm thấy phòng ${code} (kiểm tra Chủ phòng còn mở phòng & nhập đúng 5 số)!`;
+            this.statusText = `⚠️ Không tìm thấy phòng ${code} (kiểm tra Chủ phòng đã Ctrl+F5 lên bản mới chưa nhé)!`;
             this._notifyUI();
             return;
           }
@@ -413,7 +416,6 @@
         this._joinRetryTimer = null;
       }
 
-      // Gửi tín hiệu rời phòng tức thì để máy bên kia cập nhật ngay <50ms
       if (this.mqtt && this.roomCode) {
         try {
           if (this.role === "client") {
@@ -450,14 +452,23 @@
       }
     }
 
-    /* ==================== TỰ ĐỘNG NÂNG CẤP WEBRTC P2P NGẦM ==================== */
+    /* ==================== DUAL-CHANNEL WEBRTC P2P (CÓ HÀNG ĐỢI ICE CHUẨN) ==================== */
     _closeClientP2P() {
       this.hostDcOpen = false;
-      if (this.hostDc) {
+      this.hostDcFastOpen = false;
+      this.clientRemoteDescSet = false;
+      this.clientPendingIce = [];
+      if (this.hostDcFast) {
         try {
-          this.hostDc.close();
+          this.hostDcFast.close();
         } catch (_) {}
-        this.hostDc = null;
+        this.hostDcFast = null;
+      }
+      if (this.hostDcRel) {
+        try {
+          this.hostDcRel.close();
+        } catch (_) {}
+        this.hostDcRel = null;
       }
       if (this.hostPc) {
         try {
@@ -470,11 +481,24 @@
     _closeHostPeerP2P(cl) {
       if (!cl) return;
       cl.dcOpen = false;
-      if (cl.dc) {
+      cl.dcFastOpen = false;
+      cl.remoteDescSet = false;
+      cl.pendingIce = [];
+      if (cl.retryTimer) {
+        clearTimeout(cl.retryTimer);
+        cl.retryTimer = null;
+      }
+      if (cl.dcFast) {
         try {
-          cl.dc.close();
+          cl.dcFast.close();
         } catch (_) {}
-        cl.dc = null;
+        cl.dcFast = null;
+      }
+      if (cl.dcRel) {
+        try {
+          cl.dcRel.close();
+        } catch (_) {}
+        cl.dcRel = null;
       }
       if (cl.pc) {
         try {
@@ -484,27 +508,55 @@
       }
     }
 
-    _startHostWebRtcUpgrade(cl) {
-      if (typeof window.RTCPeerConnection !== "function") return;
+    _startHostWebRtcUpgrade(cl, attempt = 1) {
+      if (typeof window.RTCPeerConnection !== "function" || !this.isHost()) return;
       this._closeHostPeerP2P(cl);
+
+      const sid = randId(6);
+      cl.rtcSid = sid;
+      cl.remoteDescSet = false;
+      cl.pendingIce = [];
+
       try {
         const pc = new window.RTCPeerConnection(RTC_CONFIG);
         cl.pc = pc;
-        const dc = pc.createDataChannel("tba-fast", { ordered: true });
-        cl.dc = dc;
 
-        dc.onopen = () => {
+        // Kênh 1: Tin cậy (Lobby, Sự kiện chém/âm thanh, Nâng cấp, Kết quả)
+        const dcRel = pc.createDataChannel("tba-rel", { ordered: true });
+        cl.dcRel = dcRel;
+        dcRel.onopen = () => {
           cl.dcOpen = true;
+          // Đo ping ngay lập tức trên kênh P2P mới để thấy ping giảm về 15-30ms!
+          this._sendToClient(cl, { t: "ping", ts: performance.now() });
           this._notifyUI();
         };
-        dc.onclose = () => {
+        dcRel.onclose = () => {
           cl.dcOpen = false;
           this._notifyUI();
         };
-        dc.onerror = () => {
+        dcRel.onerror = () => {
           cl.dcOpen = false;
         };
-        dc.onmessage = (ev) => {
+        dcRel.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg) this._onHostReceiveMessage(cl.peerId, msg);
+          } catch (_) {}
+        };
+
+        // Kênh 2: Raw UDP tốc độ tối đa (Không nghẽn hàng đợi TCP Head-of-Line cho vị trí & di chuyển!)
+        const dcFast = pc.createDataChannel("tba-fast", { ordered: false, maxRetransmits: 0 });
+        cl.dcFast = dcFast;
+        dcFast.onopen = () => {
+          cl.dcFastOpen = true;
+        };
+        dcFast.onclose = () => {
+          cl.dcFastOpen = false;
+        };
+        dcFast.onerror = () => {
+          cl.dcFastOpen = false;
+        };
+        dcFast.onmessage = (ev) => {
           try {
             const msg = JSON.parse(ev.data);
             if (msg) this._onHostReceiveMessage(cl.peerId, msg);
@@ -512,75 +564,149 @@
         };
 
         pc.onicecandidate = (ev) => {
-          if (ev.candidate) {
-            this._sendViaRelayToClient(cl.peerId, { t: "rtcIce", cand: ev.candidate });
+          if (ev.candidate && cl.rtcSid === sid) {
+            const candObj = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
+            this._sendViaRelayToClient(cl.peerId, { t: "rtcIce", sid, cand: candObj });
+          }
+        };
+
+        // Cũng gửi lại Offer hoàn chỉnh khi gom xong ICE (dự phòng trường hợp gói Trickle ICE đến lệch thứ tự trên MQTT)
+        let fullSent = false;
+        pc.onicegatheringstatechange = () => {
+          if (!fullSent && pc.iceGatheringState === "complete" && pc.localDescription && !cl.dcOpen && cl.rtcSid === sid) {
+            fullSent = true;
+            this._sendViaRelayToClient(cl.peerId, { t: "rtcOfferFull", sid, sdp: pc.localDescription });
           }
         };
 
         pc.createOffer()
           .then((offer) => pc.setLocalDescription(offer))
           .then(() => {
-            this._sendViaRelayToClient(cl.peerId, { t: "rtcOffer", sdp: pc.localDescription });
+            if (cl.rtcSid === sid) {
+              this._sendViaRelayToClient(cl.peerId, { t: "rtcOffer", sid, sdp: pc.localDescription });
+            }
           })
           .catch(() => {});
+
+        // Tự thử lại 1 lần nếu mạng giật lúc bắt tay đầu
+        if (attempt < 2) {
+          cl.retryTimer = setTimeout(() => {
+            if (this.isHost() && this.clients.get(cl.peerId) === cl && !cl.dcOpen) {
+              this._startHostWebRtcUpgrade(cl, attempt + 1);
+            }
+          }, 5000);
+        }
       } catch (_) {}
     }
 
     _handleClientWebRtcSignal(msg) {
       if (typeof window.RTCPeerConnection !== "function") return;
+      const sid = msg.sid || "";
+
+      // Nếu ICE candidate tới TRƯỚC cả rtcOffer trên đường MQTT -> cất vào hàng đợi thay vì làm rơi!
+      if (msg.t === "rtcIce" && msg.cand) {
+        if (sid && this.clientRtcSid && sid !== this.clientRtcSid) return;
+        if (!this.hostPc || !this.clientRemoteDescSet) {
+          this.clientPendingIce.push({ sid, cand: msg.cand });
+        } else {
+          this.hostPc.addIceCandidate(new window.RTCIceCandidate(msg.cand)).catch(() => {});
+        }
+        return;
+      }
+
+      if (msg.t === "rtcOfferFull" && msg.sdp) {
+        // Chỉ dùng bản Full SDP dự phòng nếu chưa mở được P2P từ bản Offer đầu
+        if (this.hostDcOpen || (this.hostPc && this.clientRtcSid === sid && this.clientRemoteDescSet)) {
+          return;
+        }
+        msg.t = "rtcOffer";
+      }
+
       if (msg.t === "rtcOffer" && msg.sdp) {
+        const savedIce = this.clientPendingIce.filter((x) => !x.sid || x.sid === sid).map((x) => x.cand);
         this._closeClientP2P();
+        this.clientRtcSid = sid;
+        this.clientPendingIce = savedIce.map((cand) => ({ sid, cand }));
+
         try {
           const pc = new window.RTCPeerConnection(RTC_CONFIG);
           this.hostPc = pc;
 
           pc.ondatachannel = (ev) => {
             const dc = ev.channel;
-            this.hostDc = dc;
-            dc.onopen = () => {
-              this.hostDcOpen = true;
-              this.transportMode = "p2p";
-              this._notifyUI();
-            };
-            dc.onclose = () => {
-              this.hostDcOpen = false;
-              this.transportMode = "relay";
-              this._notifyUI();
-            };
-            dc.onerror = () => {
-              this.hostDcOpen = false;
-              this.transportMode = "relay";
-            };
-            dc.onmessage = (e) => {
-              try {
-                const data = JSON.parse(e.data);
-                if (data) this._handleMessageFromHost(data);
-              } catch (_) {}
-            };
+            if (dc.label === "tba-fast") {
+              this.hostDcFast = dc;
+              dc.onopen = () => {
+                this.hostDcFastOpen = true;
+              };
+              dc.onclose = () => {
+                this.hostDcFastOpen = false;
+              };
+              dc.onerror = () => {
+                this.hostDcFastOpen = false;
+              };
+              dc.onmessage = (e) => {
+                try {
+                  const data = JSON.parse(e.data);
+                  if (data) this._handleMessageFromHost(data);
+                } catch (_) {}
+              };
+            } else {
+              this.hostDcRel = dc;
+              dc.onopen = () => {
+                this.hostDcOpen = true;
+                this.transportMode = "p2p";
+                this.sendToHost({ t: "ping", ts: performance.now() });
+                this._notifyUI();
+              };
+              dc.onclose = () => {
+                this.hostDcOpen = false;
+                this.transportMode = "relay";
+                this._notifyUI();
+              };
+              dc.onerror = () => {
+                this.hostDcOpen = false;
+                this.transportMode = "relay";
+              };
+              dc.onmessage = (e) => {
+                try {
+                  const data = JSON.parse(e.data);
+                  if (data) this._handleMessageFromHost(data);
+                } catch (_) {}
+              };
+            }
           };
 
           pc.onicecandidate = (ev) => {
-            if (ev.candidate) {
-              this._sendViaRelayToHost({ t: "rtcIce", cid: this.myPeerId, cand: ev.candidate });
+            if (ev.candidate && this.clientRtcSid === sid) {
+              const candObj = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
+              this._sendViaRelayToHost({ t: "rtcIce", sid, cand: candObj });
             }
           };
 
           pc.setRemoteDescription(new window.RTCSessionDescription(msg.sdp))
-            .then(() => pc.createAnswer())
+            .then(() => {
+              this.clientRemoteDescSet = true;
+              while (this.clientPendingIce.length > 0) {
+                const item = this.clientPendingIce.shift();
+                if (!item.sid || item.sid === sid) {
+                  pc.addIceCandidate(new window.RTCIceCandidate(item.cand)).catch(() => {});
+                }
+              }
+              return pc.createAnswer();
+            })
             .then((ans) => pc.setLocalDescription(ans))
             .then(() => {
-              this._sendViaRelayToHost({ t: "rtcAns", cid: this.myPeerId, sdp: pc.localDescription });
+              if (this.clientRtcSid === sid) {
+                this._sendViaRelayToHost({ t: "rtcAns", sid, sdp: pc.localDescription });
+              }
             })
             .catch(() => {});
-        } catch (_) {}
-      } else if (msg.t === "rtcIce" && msg.cand && this.hostPc) {
-        try {
-          this.hostPc.addIceCandidate(new window.RTCIceCandidate(msg.cand)).catch(() => {});
         } catch (_) {}
       }
     }
 
-    /* ==================== GỬI / NHẬN TIN NHẮN HYBRID ==================== */
+    /* ==================== GỬI / NHẬN TIN NHẮN HYBRID (FAST UDP + RELIABLE) ==================== */
     _sendViaRelayToClient(pid, payload) {
       if (!this.mqtt || !this.roomCode) return;
       try {
@@ -596,12 +722,23 @@
       } catch (_) {}
     }
 
-    _sendToClient(cl, payload, preSerialized = null) {
+    _sendToClient(cl, payload, preSerialized = null, preferFastUdp = false) {
       if (!cl) return;
       const str = preSerialized || JSON.stringify(payload);
-      if (cl.dcOpen && cl.dc && cl.dc.readyState === "open") {
+      if (preferFastUdp && cl.dcFastOpen && cl.dcFast && cl.dcFast.readyState === "open") {
         try {
-          cl.dc.send(str);
+          // Bỏ qua nếu bộ đệm đang nghẽn để luôn gửi tọa độ mới nhất 0ms delay
+          if (cl.dcFast.bufferedAmount < 32768) {
+            cl.dcFast.send(str);
+          }
+          return;
+        } catch (_) {
+          cl.dcFastOpen = false;
+        }
+      }
+      if (cl.dcOpen && cl.dcRel && cl.dcRel.readyState === "open") {
+        try {
+          cl.dcRel.send(str);
           return;
         } catch (_) {
           cl.dcOpen = false;
@@ -618,16 +755,34 @@
       if (!this.isHost() || this.clients.size === 0) return;
       const str = JSON.stringify(payload);
       for (const cl of this.clients.values()) {
-        this._sendToClient(cl, payload, str);
+        this._sendToClient(cl, payload, str, false);
       }
     }
 
-    sendToHost(payload) {
+    broadcastFast(payload) {
+      if (!this.isHost() || this.clients.size === 0) return;
+      const str = JSON.stringify(payload);
+      for (const cl of this.clients.values()) {
+        this._sendToClient(cl, payload, str, true);
+      }
+    }
+
+    sendToHost(payload, preferFastUdp = false) {
       if (!this.isClient()) return;
       payload.cid = this.myPeerId;
-      if (this.hostDcOpen && this.hostDc && this.hostDc.readyState === "open") {
+      if (preferFastUdp && this.hostDcFastOpen && this.hostDcFast && this.hostDcFast.readyState === "open") {
         try {
-          this.hostDc.send(JSON.stringify(payload));
+          if (this.hostDcFast.bufferedAmount < 16384) {
+            this.hostDcFast.send(JSON.stringify(payload));
+          }
+          return;
+        } catch (_) {
+          this.hostDcFastOpen = false;
+        }
+      }
+      if (this.hostDcOpen && this.hostDcRel && this.hostDcRel.readyState === "open") {
+        try {
+          this.hostDcRel.send(JSON.stringify(payload));
           return;
         } catch (_) {
           this.hostDcOpen = false;
@@ -650,7 +805,6 @@
       if (!this.isHost() || !msg || typeof msg !== "object") return;
 
       if (msg.t === "join") {
-        // Hỗ trợ idempotent nếu Client gửi lại gói join
         if (this.clients.has(pid)) {
           const existing = this.clients.get(pid);
           existing.lastSeenAt = performance.now();
@@ -690,9 +844,15 @@
           inputs: [this._emptyRemoteCtrl(), this._emptyRemoteCtrl(), this._emptyRemoteCtrl()],
           pingMs: 35,
           lastSeenAt: performance.now(),
+          rtcSid: "",
+          remoteDescSet: false,
+          pendingIce: [],
+          retryTimer: null,
           pc: null,
-          dc: null,
-          dcOpen: false
+          dcRel: null,
+          dcFast: null,
+          dcOpen: false,
+          dcFastOpen: false
         };
 
         this.clients.set(pid, cl);
@@ -707,12 +867,11 @@
         this._rebuildAndBroadcastLobby();
         this._notifyUI();
 
-        // Kích hoạt nâng cấp WebRTC P2P ngầm ngay sau khi đã vào phòng thành công
         setTimeout(() => {
           if (this.isHost() && this.clients.get(pid) === cl) {
-            this._startHostWebRtcUpgrade(cl);
+            this._startHostWebRtcUpgrade(cl, 1);
           }
-        }, 250);
+        }, 150);
         return;
       }
 
@@ -724,13 +883,24 @@
         this._dropClientOnHost(pid);
         return;
       } else if (msg.t === "rtcAns" && msg.sdp && cl.pc) {
-        try {
-          cl.pc.setRemoteDescription(new window.RTCSessionDescription(msg.sdp)).catch(() => {});
-        } catch (_) {}
+        if (msg.sid && cl.rtcSid && msg.sid !== cl.rtcSid) return;
+        cl.pc
+          .setRemoteDescription(new window.RTCSessionDescription(msg.sdp))
+          .then(() => {
+            cl.remoteDescSet = true;
+            while (cl.pendingIce.length > 0) {
+              const cand = cl.pendingIce.shift();
+              cl.pc.addIceCandidate(new window.RTCIceCandidate(cand)).catch(() => {});
+            }
+          })
+          .catch(() => {});
       } else if (msg.t === "rtcIce" && msg.cand && cl.pc) {
-        try {
+        if (msg.sid && cl.rtcSid && msg.sid !== cl.rtcSid) return;
+        if (!cl.remoteDescSet) {
+          cl.pendingIce.push(msg.cand);
+        } else {
           cl.pc.addIceCandidate(new window.RTCIceCandidate(msg.cand)).catch(() => {});
-        } catch (_) {}
+        }
       } else if (msg.t === "updateSlots") {
         const game = window.TBA.game;
         if (game && game.state !== "lobby") return;
@@ -774,6 +944,7 @@
       } else if (msg.t === "pong") {
         cl.pingMs = Math.max(1, Math.round(performance.now() - (Number(msg.ts) || 0)));
         this._recomputeHostPing();
+        this._notifyUI();
       }
     }
 
@@ -965,7 +1136,7 @@
           this.onHostDisconnected();
         }
         this._notifyUI();
-      } else if (msg.t === "rtcOffer" || msg.t === "rtcIce") {
+      } else if (msg.t === "rtcOffer" || msg.t === "rtcOfferFull" || msg.t === "rtcIce") {
         this._handleClientWebRtcSignal(msg);
       } else if (msg.t === "notice") {
         this.statusText = "ℹ️ " + (msg.text || "");
@@ -987,6 +1158,11 @@
       } else if (msg.t === "snap") {
         if (typeof this.onSnapshot === "function") {
           this.onSnapshot(msg);
+        }
+      } else if (msg.t === "ev") {
+        const game = window.TBA.game;
+        if (msg.ev && game) {
+          this.replayEvents(msg.ev, window.TBA.vfx, window.TBA.audio, game);
         }
       } else if (msg.t === "upgState") {
         if (typeof this.onUpgradeSync === "function") {
@@ -1057,7 +1233,7 @@
       const self = this;
       const shouldCap = (important = true) => {
         if (self.role !== "host" || !self.capturingEvents || self.clients.size === 0) return false;
-        return important ? self.outEvents.length < 85 : self.outEvents.length < 44;
+        return important ? self.outEvents.length < 75 : self.outEvents.length < 30;
       };
 
       const wrapVfx = (method, code, important, mapper) => {
@@ -1077,8 +1253,8 @@
       wrapVfx("addText", "tx", true, (a) => [r1(a[0]), r1(a[1]), String(a[2] || ""), a[3] || "#fff", a[4] || 18, r2(a[5] || 0.7)]);
       wrapVfx("addStarFlare", "sf", false, (a) => [r1(a[0]), r1(a[1]), r1(a[2] || 28), a[3] || "#fef08a", r2(a[4] || 0.09)]);
       wrapVfx("addGlow", "gl", false, (a) => [r1(a[0]), r1(a[1]), r1(a[2]), a[3], r2(a[4] || 0.35)]);
-      wrapVfx("burst", "bs", false, (a) => [r1(a[0]), r1(a[1]), Math.min(18, a[2] || 6), a[3], r1(a[4] || 80), r1(a[5] || 300), r1(a[6] || 2.5), r1(a[7] || 5.5), r2(a[8] || 0.38), a[9] || "circle"]);
-      wrapVfx("sparks", "sp", false, (a) => [r1(a[0]), r1(a[1]), r2(a[2]), Math.min(14, a[3] || 6), a[4], r2(a[5] || 0.7), r1(a[6] || 360)]);
+      wrapVfx("burst", "bs", false, (a) => [r1(a[0]), r1(a[1]), Math.min(14, a[2] || 6), a[3], r1(a[4] || 80), r1(a[5] || 300), r1(a[6] || 2.5), r1(a[7] || 5.5), r2(a[8] || 0.38), a[9] || "circle"]);
+      wrapVfx("sparks", "sp", false, (a) => [r1(a[0]), r1(a[1]), r2(a[2]), Math.min(10, a[3] || 6), a[4], r2(a[5] || 0.7), r1(a[6] || 360)]);
       wrapVfx("flash", "fl", true, (a) => [a[0] || "#ffffff", r2(a[1] || 0.25)]);
       wrapVfx("addShake", "sh", false, (a) => [r1(a[0])]);
       wrapVfx("triggerSlowMo", "sm", true, (a) => [r2(a[0]), r2(a[1] || 0.28)]);

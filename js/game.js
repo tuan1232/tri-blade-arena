@@ -49,6 +49,10 @@
       ];
       this.onlineFillBots = false;
       this.netSnapTimer = 0;
+      this.netSnapSeq = 0;
+      this._sentEnemyMeta = new Set();
+      this._clientEnemyMeta = new Map();
+      this._lastClientInputSig = "";
       this.clientInputTimer = 0;
       this.clientEdgeMask = [0, 0, 0];
       this.clientProjTrails = new Map();
@@ -923,6 +927,8 @@
       this.bossQueue.length = 0;
       this.waveMutator = "";
       this.netSnapTimer = 0;
+      this.netSnapSeq = 0;
+      this._sentEnemyMeta.clear();
       this.pillars = this.mode === "pvp" ? PILLARS_PVP : PILLARS_COOP;
 
       if (net.isHost() && net.sharedLobby) {
@@ -999,6 +1005,9 @@
       vfx.reset();
       input.clearAllKeys();
       this.clientProjTrails.clear();
+      this._clientEnemyMeta.clear();
+      this._lastClientInputSig = "";
+      this._lastClientSeq = 0;
       this.clientEdgeMask = [0, 0, 0];
       this.clientInputTimer = 0;
       this.round = 1;
@@ -1806,8 +1815,13 @@
           }
         }
         if (net.isHost()) {
+          // Đẩy sự kiện chém/âm thanh qua kênh tin cậy ngay lập tức để không trễ cảm giác đánh
+          const evNow = net.flushOutEvents();
+          if (evNow) {
+            net.broadcast({ t: "ev", ev: evNow });
+          }
           this.netSnapTimer += rawDt;
-          const snapInterval = net.isDirectP2P() ? 0.033 : 0.042;
+          const snapInterval = net.isDirectP2P() ? 0.033 : 0.05;
           if (this.netSnapTimer >= snapInterval) {
             this.netSnapTimer = 0;
             this._broadcastSnapshot();
@@ -1830,7 +1844,7 @@
       requestAnimationFrame((t) => this._loop(t));
     }
 
-    /* ==================== ONLINE P2P SYNC (SNAPSHOT 30HZ & LERP 60FPS) ==================== */
+    /* ==================== ONLINE P2P SYNC (CSP 0MS + DELTA SNAPSHOT + RAW UDP) ==================== */
     _tickClientSendInput(dt) {
       let hasNewEdge = false;
       const count = Math.min(net.maxLocalOnline(), this.onlineLocalSlots.length);
@@ -1847,6 +1861,18 @@
           mask |= 4;
           input.acknowledgeAction(i, "dash");
           hasNewEdge = true;
+          // Kích hoạt dự đoán lướt (Client-Side Dash Prediction) ngay lập tức trên máy Khách!
+          const myF = this.fighters.find((f) => !f.isBot && !f.isRemote && f.slotIdx === i);
+          if (myF && myF.alive && !myF.downed && myF.dashCd <= 0.05) {
+            const dir = Math.hypot(st.moveX, st.moveY) > 0.1 ? Math.atan2(st.moveY, st.moveX) : myF.angle;
+            myF.angle = dir;
+            myF.dashCd = 0.45;
+            if (myF.classId !== "gunner" && myF.classId !== "ice") {
+              myF._predDashT = 0.15;
+              myF._predDashVx = Math.cos(dir) * 820;
+              myF._predDashVy = Math.sin(dir) * 820;
+            }
+          }
         }
         if (st.skillPressed) {
           mask |= 8;
@@ -1866,11 +1892,23 @@
         ]);
       }
 
+      const sig = JSON.stringify(states);
+      const changed = sig !== this._lastClientInputSig;
       this.clientInputTimer += dt;
-      if (hasNewEdge || this.clientInputTimer >= 0.03) {
+
+      // Bấm nút kỹ năng/đánh -> gửi ngay qua kênh Tin Cậy (0% rớt nút)
+      // Đổi hướng di chuyển -> gửi qua kênh Raw UDP (chống nghẽn hàng đợi TCP!)
+      const minMoveDt = net.isDirectP2P() ? 0.022 : 0.036;
+      if (hasNewEdge) {
         this.clientInputTimer = 0;
         this.clientEdgeMask = [0, 0, 0];
-        net.sendToHost({ t: "in", d: states });
+        this._lastClientInputSig = sig;
+        net.sendToHost({ t: "in", d: states }, false);
+      } else if ((changed && this.clientInputTimer >= minMoveDt) || this.clientInputTimer >= 0.16) {
+        this.clientInputTimer = 0;
+        this.clientEdgeMask = [0, 0, 0];
+        this._lastClientInputSig = sig;
+        net.sendToHost({ t: "in", d: states }, true);
       }
     }
 
@@ -1879,85 +1917,97 @@
         net.outEvents.length = 0;
         return;
       }
+      const ri = (v) => Math.round(v || 0);
       const r1 = (v) => Math.round((v || 0) * 10) / 10;
       const r2 = (v) => Math.round((v || 0) * 100) / 100;
 
+      this.netSnapSeq++;
+      const fullRefresh = this.netSnapSeq % 45 === 1;
+      if (fullRefresh) this._sentEnemyMeta.clear();
+
+      const evLeft = net.flushOutEvents();
+      if (evLeft) {
+        net.broadcast({ t: "ev", ev: evLeft });
+      }
+
       const fData = this.fighters.map((f) => [
-        r1(f.x),
-        r1(f.y),
-        r1(f.vx),
-        r1(f.vy),
+        ri(f.x),
+        ri(f.y),
+        ri(f.vx),
+        ri(f.vy),
         r2(f.angle),
-        Math.round(f.hp),
+        ri(f.hp),
         f.maxHp,
-        Math.round(f.shield),
-        r1(f.fury),
-        f.alive ? 1 : 0,
-        f.downed ? 1 : 0,
+        ri(f.shield),
+        ri(f.fury),
+        (f.alive ? 1 : 0) |
+          (f.downed ? 2 : 0) |
+          (f.morphForm === "ranged" ? 4 : 0) |
+          (f.isBot ? 8 : 0) |
+          (f.freezeTimer > 0 ? 16 : 0) |
+          (f.invisible > 0 ? 32 : 0) |
+          (f.dashTimer > 0 ? 64 : 0),
         r2(f.reviveProgress),
-        r2(f.invisible),
-        r2(f.freezeTimer),
-        f.morphForm === "ranged" ? 1 : 0,
         f.wins,
-        r2(f.dashCd),
-        r2(f.skillCd),
-        f.stats.kos,
-        r2(f.dashTimer),
-        f.isBot ? 1 : 0
+        r1(f.dashCd),
+        r1(f.skillCd),
+        f.stats.kos
       ]);
 
-      const eData = this.enemies.map((e) => [
-        e.id,
-        e.type,
-        e.isBoss ? 1 : 0,
-        e.name || "",
-        e.color,
-        e.color2,
-        r1(e.radius),
-        r1(e.x),
-        r1(e.y),
-        r1(e.vx),
-        r1(e.vy),
-        r2(e.angle),
-        Math.round(e.hp),
-        e.maxHp,
-        Math.round(e.shield || 0),
-        r2(e.hitFlash || 0),
-        r2(e.freezeTimer || 0),
-        r2(e.stealthAlpha !== undefined ? e.stealthAlpha : 1),
-        e.phase || 1,
-        r2(e.laserActive || 0),
-        r2(e.laserAngle || 0),
-        e.healTarget ? e.healTarget.id : ""
-      ]);
+      const eData = this.enemies.map((e) => {
+        const flags =
+          (e.hitFlash > 0 ? 1 : 0) |
+          (e.freezeTimer > 0 ? 2 : 0) |
+          (e.phase === 2 ? 4 : 0) |
+          (e.stealthAlpha !== undefined && e.stealthAlpha < 0.95 ? 8 : 0);
+        const row = [
+          e.id,
+          ri(e.x),
+          ri(e.y),
+          ri(e.vx),
+          ri(e.vy),
+          r2(e.angle),
+          ri(e.hp),
+          ri(e.shield || 0),
+          flags,
+          e.laserActive > 0 ? r2(e.laserAngle) : null,
+          e.healTarget ? e.healTarget.id : null
+        ];
+        if (!this._sentEnemyMeta.has(e.id)) {
+          this._sentEnemyMeta.add(e.id);
+          row.push([e.type, e.isBoss ? 1 : 0, e.name || "", e.color, e.color2, ri(e.radius), e.maxHp]);
+        }
+        return row;
+      });
 
       const pData = this.projectiles.map((pr) => {
         if (!pr._nid) pr._nid = this._nextProjNid++;
-        return [pr._nid, r1(pr.x), r1(pr.y), r1(pr.vx), r1(pr.vy), r1(pr.radius), pr.color];
+        return [pr._nid, ri(pr.x), ri(pr.y), ri(pr.vx), ri(pr.vy), r1(pr.radius), pr.color];
       });
 
       const hData = this.hazards.map((h) => [
         h.kind,
-        r1(h.x),
-        r1(h.y),
-        r1(h.radius || 0),
+        ri(h.x),
+        ri(h.y),
+        ri(h.radius || 0),
         h.color || "",
         r2(h.timer || 0),
         r2(h.maxTimer || 1),
         r2(h.angle || 0),
-        r1(h.length || 0),
-        r1(h.width || 0)
+        ri(h.length || 0),
+        ri(h.width || 0)
       ]);
 
-      const cData = this.cores.map((c) => [r1(c.x), r1(c.y), r1(c.radius), c.color, c.label, r2(c.pulse)]);
+      const cData = this.cores.map((c) => [ri(c.x), ri(c.y), ri(c.radius), c.color, c.label, r1(c.pulse)]);
 
-      net.broadcast({
+      net.broadcastFast({
         t: "snap",
+        seq: this.netSnapSeq,
         st: this.state,
         rd: this.round,
         wv: this.wave,
-        el: r2(this.elapsed),
-        zr: r1(this.zoneRadius),
+        el: r1(this.elapsed),
+        zr: ri(this.zoneRadius),
         sb: r2(this.synergyBeamTimer),
         cb: this.comboCount,
         qLeft: this.spawnQueue.length + this.bossQueue.length,
@@ -1966,13 +2016,18 @@
         e: eData,
         p: pData,
         h: hData,
-        c: cData,
-        ev: net.flushOutEvents()
+        c: cData
       });
     }
 
     _applyClientSnapshot(msg) {
       if (!net.isClient()) return;
+      // Bỏ qua các gói UDP cũ đến trễ thứ tự
+      if (msg.seq && this._lastClientSeq && msg.seq < this._lastClientSeq && this._lastClientSeq - msg.seq < 300) {
+        return;
+      }
+      if (msg.seq) this._lastClientSeq = msg.seq;
+
       if (msg.st === "playing" || msg.st === "roundOver") {
         if (this.state !== "paused") this.state = msg.st;
       }
@@ -1985,75 +2040,122 @@
       this._clientQueueLeft = msg.qLeft || 0;
       this._clientBossQueueLeft = msg.bLeft || 0;
 
+      // Bù độ trễ một chiều (One-way latency lead) để đối chiếu vị trí chuẩn theo thời gian thực
+      const oneWayLead = Math.min(0.18, ((net.pingMs || 30) * 0.5) / 1000);
+      const remoteLead = Math.min(0.09, oneWayLead * 0.65);
+
       // Fighters
       if (Array.isArray(msg.f)) {
         for (let i = 0; i < msg.f.length && i < this.fighters.length; i++) {
           const d = msg.f[i];
           const f = this.fighters[i];
-          if (Math.hypot(d[0] - f.x, d[1] - f.y) > 160) {
-            f.x = d[0];
-            f.y = d[1];
-          }
-          f._tx = d[0];
-          f._ty = d[1];
-          f.vx = d[2];
-          f.vy = d[3];
-          f._ta = d[4];
+          const isMine = !f.isBot && !f.isRemote;
+          const flags = d[9] || 0;
+
           f.hp = d[5];
           f.maxHp = d[6];
           f.shield = d[7];
           f.fury = d[8];
-          f.alive = !!d[9];
-          f.downed = !!d[10];
-          f.reviveProgress = d[11];
-          f.invisible = d[12];
-          f.freezeTimer = d[13];
-          f.morphForm = d[14] ? "ranged" : "melee";
-          f.wins = d[15];
-          f.dashCd = d[16];
-          f.skillCd = d[17];
-          f.stats.kos = d[18];
-          f.dashTimer = d[19];
-          f.isBot = !!d[20];
+          f.alive = !!(flags & 1);
+          f.downed = !!(flags & 2);
+          f.morphForm = flags & 4 ? "ranged" : "melee";
+          f.isBot = !!(flags & 8);
+          f.freezeTimer = flags & 16 ? 0.25 : 0;
+          f.invisible = flags & 32 ? 0.25 : 0;
+          f.dashTimer = flags & 64 ? 0.12 : 0;
+          f.reviveProgress = d[10];
+          f.wins = d[11];
+          f.dashCd = d[12];
+          f.skillCd = d[13];
+          f.stats.kos = d[14];
+
+          if (isMine && f.alive && !f.downed && this.state === "playing") {
+            // Nhân vật của chính máy Khách: bù trễ 1 chiều để không bao giờ bị giật lùi lại vị trí cũ!
+            const projX = d[0] + d[2] * oneWayLead;
+            const projY = d[1] + d[3] * oneWayLead;
+            const drift = Math.hypot(projX - f.x, projY - f.y);
+            if (drift > 165) {
+              f.x = projX;
+              f.y = projY;
+            }
+            f._tx = projX;
+            f._ty = projY;
+          } else {
+            const projX = d[0] + d[2] * remoteLead;
+            const projY = d[1] + d[3] * remoteLead;
+            if (Math.hypot(projX - f.x, projY - f.y) > 175) {
+              f.x = projX;
+              f.y = projY;
+            }
+            f._tx = projX;
+            f._ty = projY;
+            f.vx = d[2];
+            f.vy = d[3];
+            f._ta = d[4];
+          }
         }
       }
 
-      // Enemies
+      // Enemies (giải nén từ cache metadata)
       if (Array.isArray(msg.e)) {
         const prevMap = new Map();
         for (const oldE of this.enemies) prevMap.set(oldE.id, oldE);
         const nextEnemies = [];
         for (let i = 0; i < msg.e.length; i++) {
           const d = msg.e[i];
-          const old = prevMap.get(d[0]);
-          const tx = d[7];
-          const ty = d[8];
-          const eObj = old || { id: d[0], x: tx, y: ty, angle: d[11] };
-          if (Math.hypot(tx - eObj.x, ty - eObj.y) > 180) {
+          const eid = d[0];
+          if (Array.isArray(d[11])) {
+            const m = d[11];
+            this._clientEnemyMeta.set(eid, {
+              type: m[0],
+              isBoss: !!m[1],
+              name: m[2],
+              color: m[3],
+              color2: m[4],
+              radius: m[5],
+              maxHp: m[6]
+            });
+          }
+          const meta = this._clientEnemyMeta.get(eid) || {
+            type: "drone",
+            isBoss: false,
+            name: "QUÁI",
+            color: "#ff3b5c",
+            color2: "#fb923c",
+            radius: 18,
+            maxHp: Math.max(1, d[6])
+          };
+
+          const tx = d[1] + d[3] * remoteLead;
+          const ty = d[2] + d[4] * remoteLead;
+          const old = prevMap.get(eid);
+          const eObj = old || { id: eid, x: tx, y: ty, angle: d[5] };
+          if (Math.hypot(tx - eObj.x, ty - eObj.y) > 190) {
             eObj.x = tx;
             eObj.y = ty;
           }
-          eObj.type = d[1];
-          eObj.isBoss = !!d[2];
-          eObj.name = d[3];
-          eObj.color = d[4];
-          eObj.color2 = d[5];
-          eObj.radius = d[6];
+          const flags = d[8] || 0;
+          eObj.type = meta.type;
+          eObj.isBoss = meta.isBoss;
+          eObj.name = meta.name;
+          eObj.color = meta.color;
+          eObj.color2 = meta.color2;
+          eObj.radius = meta.radius;
+          eObj.maxHp = meta.maxHp;
           eObj._tx = tx;
           eObj._ty = ty;
-          eObj.vx = d[9];
-          eObj.vy = d[10];
-          eObj._ta = d[11];
-          eObj.hp = d[12];
-          eObj.maxHp = d[13];
-          eObj.shield = d[14];
-          eObj.hitFlash = d[15];
-          eObj.freezeTimer = d[16];
-          eObj.stealthAlpha = d[17];
-          eObj.phase = d[18];
-          eObj.laserActive = d[19];
-          eObj.laserAngle = d[20];
-          eObj._healTargetId = d[21];
+          eObj.vx = d[3];
+          eObj.vy = d[4];
+          eObj._ta = d[5];
+          eObj.hp = d[6];
+          eObj.shield = d[7];
+          eObj.hitFlash = flags & 1 ? 0.1 : 0;
+          eObj.freezeTimer = flags & 2 ? 0.25 : 0;
+          eObj.phase = flags & 4 ? 2 : 1;
+          eObj.stealthAlpha = flags & 8 ? 0.25 : 1;
+          eObj.laserActive = d[9] !== null && d[9] !== undefined ? 0.25 : 0;
+          eObj.laserAngle = d[9] || 0;
+          eObj._healTargetId = d[10] || "";
           nextEnemies.push(eObj);
         }
         const byId = new Map();
@@ -2075,12 +2177,14 @@
             trail = [];
             this.clientProjTrails.set(nid, trail);
           }
-          trail.push({ x: d[1], y: d[2] });
+          const px = d[1] + d[3] * remoteLead;
+          const py = d[2] + d[4] * remoteLead;
+          trail.push({ x: px, y: py });
           if (trail.length > 5) trail.shift();
           return {
             _nid: nid,
-            x: d[1],
-            y: d[2],
+            x: px,
+            y: py,
             vx: d[3],
             vy: d[4],
             radius: d[5],
@@ -2125,27 +2229,69 @@
     }
 
     _updateClientInterpolation(dt) {
-      const alpha = Math.min(1, dt * 22);
+      const alpha = Math.min(1, dt * 20);
       for (const f of this.fighters) {
         if (!f.alive) continue;
-        if (typeof f._tx === "number") {
-          f._tx += f.vx * dt * 0.55;
-          f._ty += f.vy * dt * 0.55;
-          f.x += (f._tx - f.x) * alpha;
-          f.y += (f._ty - f.y) * alpha;
-        }
-        if (typeof f._ta === "number") {
-          f.angle += this._angleDiff(f._ta, f.angle) * Math.min(1, dt * 24);
-        }
-        if (f.dashTimer > 0) {
-          f.dashTimer = Math.max(0, f.dashTimer - dt);
-          vfx.addAfterimage(f.x, f.y, f.radius, f.angle, f.cls.color, 0.16);
+        const isMine = !f.isBot && !f.isRemote;
+
+        if (isMine && !f.downed && this.state === "playing") {
+          // CLIENT-SIDE PREDICTION (0ms phản hồi bàn phím cho nhân vật của chính máy Khách!)
+          const st = input.getPlayerState(f.slotIdx);
+          const mx = st.moveX;
+          const my = st.moveY;
+          const ml = Math.hypot(mx, my);
+          if (ml > 0.05) {
+            f.angle = Math.atan2(my, mx);
+          }
+
+          if (f._predDashT && f._predDashT > 0) {
+            f._predDashT -= dt;
+            f.vx = f._predDashVx || 0;
+            f.vy = f._predDashVy || 0;
+            vfx.addAfterimage(f.x, f.y, f.radius, f.angle, f.cls.color, 0.16);
+          } else {
+            const spd = f.cls.speed * (f.freezeTimer > 0 ? 0.32 : 1);
+            const tvx = ml > 0.05 ? (mx / ml) * spd : 0;
+            const tvy = ml > 0.05 ? (my / ml) * spd : 0;
+            f.vx += (tvx - f.vx) * Math.min(1, dt * 18);
+            f.vy += (tvy - f.vy) * Math.min(1, dt * 18);
+          }
+
+          f.x += f.vx * dt;
+          f.y += f.vy * dt;
+          this._resolveFighterBounds(f, false);
+
+          // Kéo nhẹ mềm mại về vị trí chuẩn của Host để không bao giờ lệch map nhưng không giật cục
+          if (typeof f._tx === "number") {
+            f._tx += f.vx * dt * 0.35;
+            f._ty += f.vy * dt * 0.35;
+            const err = Math.hypot(f._tx - f.x, f._ty - f.y);
+            const pull = err > 55 ? Math.min(1, dt * 14) : Math.min(1, dt * 6);
+            f.x += (f._tx - f.x) * pull;
+            f.y += (f._ty - f.y) * pull;
+          }
+          if (f.dashCd > 0) f.dashCd = Math.max(0, f.dashCd - dt);
+          if (f.skillCd > 0) f.skillCd = Math.max(0, f.skillCd - dt);
+        } else {
+          if (typeof f._tx === "number") {
+            f._tx += f.vx * dt * 0.6;
+            f._ty += f.vy * dt * 0.6;
+            f.x += (f._tx - f.x) * alpha;
+            f.y += (f._ty - f.y) * alpha;
+          }
+          if (typeof f._ta === "number") {
+            f.angle += this._angleDiff(f._ta, f.angle) * Math.min(1, dt * 24);
+          }
+          if (f.dashTimer > 0) {
+            f.dashTimer = Math.max(0, f.dashTimer - dt);
+            vfx.addAfterimage(f.x, f.y, f.radius, f.angle, f.cls.color, 0.16);
+          }
         }
       }
       for (const e of this.enemies) {
         if (typeof e._tx === "number") {
-          e._tx += e.vx * dt * 0.55;
-          e._ty += e.vy * dt * 0.55;
+          e._tx += e.vx * dt * 0.6;
+          e._ty += e.vy * dt * 0.6;
           e.x += (e._tx - e.x) * alpha;
           e.y += (e._ty - e.y) * alpha;
         }
