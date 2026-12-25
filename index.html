@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TAM KIẾM LOẠN ĐẤU: NEON OVERDRIVE</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Canvas chiến đấu -->
+    <canvas id="gameCanvas"></canvas>
+
+    <!-- Dải băng Cut-in Tuyệt Kỹ / Hợp Kích -->
+    <div id="cutinOverlay" class="cutin-overlay hidden" aria-hidden="true">
+      <div class="cutin-stripe" id="cutinStripe">
+        <div class="cutin-tag" id="cutinTag">P1 // HỎA KIẾM</div>
+        <div class="cutin-title" id="cutinTitle">NHẬT THỰC TRẢM</div>
+      </div>
+    </div>
+
+    <!-- Thông báo lớn giữa màn hình (Hiệp, Wave, Clash, KO...) -->
+    <div id="announcer" class="announcer hidden" aria-hidden="true">
+      <div id="announcerMain" class="announcer-main">HIỆP 1</div>
+      <div id="announcerSub" class="announcer-sub">CHIẾN ĐẤU!</div>
+    </div>
+
+    <!-- HUD TRONG TRẬN -->
+    <div id="hud" class="hud hidden">
+      <!-- Top Bar -->
+      <div class="hud-top">
+        <div class="hud-top-left">
+          <div class="badge-mode" id="hudModeBadge">ĐẠI CHIẾN ĐẤU TRƯỜNG</div>
+          <div class="fps-pill" id="hudFps">60 FPS</div>
+          <div class="fps-pill net-pill hidden" id="hudNetPing">🟢 15ms</div>
+          <div class="combo-pill hidden" id="hudComboBadge">🔥 COMBO x5</div>
+        </div>
+
+        <div class="hud-center">
+          <div id="hudRoundInfo" class="hud-round-info">HIỆP 1</div>
+          <div id="hudTimer" class="hud-timer">00:35</div>
+          <!-- Thanh máu Boss (chỉ hiện ở Co-op khi có Boss) -->
+          <div id="bossBarWrap" class="boss-bar-wrap hidden">
+            <div class="boss-name" id="bossName">OMEGA OVERLORD</div>
+            <div class="boss-hp-track">
+              <div class="boss-hp-fill" id="bossHpFill"></div>
+              <div class="boss-phase-mark" id="bossPhaseMark"></div>
+            </div>
+            <div class="boss-hp-text" id="bossHpText">1000 / 1000</div>
+          </div>
+        </div>
+
+        <div class="hud-top-right">
+          <button id="btnToggleHitbox" class="hud-icon-btn" title="Bật/Tắt vòng Hitbox (Phím H)">◎</button>
+          <button id="btnToggleMute" class="hud-icon-btn" title="Bật/Tắt âm thanh">🔊</button>
+          <button id="btnOpenPause" class="hud-icon-btn" title="Tạm dừng (Esc)">⏸</button>
+        </div>
+      </div>
+
+      <!-- Bottom Bar: 3 thẻ thông tin người chơi -->
+      <div class="hud-bottom" id="hudPlayers">
+        <!-- Render động từ JS -->
+      </div>
+    </div>
+
+    <!-- MÀN HÌNH SẢNH CHÍNH (LOBBY) -->
+    <div id="lobbyScreen" class="screen-overlay lobby-screen">
+      <div class="lobby-bg-grid"></div>
+      <div class="lobby-shell">
+        <header class="lobby-header">
+          <div class="title-kicker">1–4P OFFLINE &amp; 2-MACHINE 6P ONLINE ARENA</div>
+          <h1 class="game-title">LỤC KIẾM <span>LOẠN ĐẤU</span></h1>
+          <div class="game-subtitle">NEON OVERDRIVE • OFFLINE 1–4P HOẶC GHÉP PHÒNG ONLINE 2 MÁY (TỐI ĐA 6 NGƯỜI)</div>
+        </header>
+
+        <!-- Chọn chế độ -->
+        <section class="mode-selector">
+          <button class="mode-card active" data-mode="pvp" id="modePvpBtn">
+            <div class="mode-icon">⚔️</div>
+            <div class="mode-info">
+              <div class="mode-title">ĐẠI CHIẾN ĐẤU TRƯỜNG (PvP)</div>
+              <div class="mode-desc">1–4 người hỗn chiến • Đọ Kiếm CLASH • Đập Tường • Vòng Bo Plasma • 3 Vương Miện</div>
+            </div>
+          </button>
+          <button class="mode-card" data-mode="coop" id="modeCoopBtn">
+            <div class="mode-icon">🛡️</div>
+            <div class="mode-info">
+              <div class="mode-title">LIÊN MINH ENDLESS (Đồng Minh)</div>
+              <div class="mode-desc">Cứu đồng đội • Nâng cấp mỗi 2 Wave • Đàn Boss mỗi 3 Wave <span id="coopBestBadge" class="best-badge"></span></div>
+            </div>
+          </button>
+          <button class="mode-card" data-mode="hardcore" id="modeHardcoreBtn">
+            <div class="mode-icon">☠️</div>
+            <div class="mode-info">
+              <div class="mode-title">ENDLESS HARDCORE (Tử Chiến)</div>
+              <div class="mode-desc">Chết là hết (không hồi sinh) • Quái cực gắt • Thánh Quang tăng sát thương &amp; hồi máu khủng <span id="hardcoreBestBadge" class="best-badge hardcore"></span></div>
+            </div>
+          </button>
+        </section>
+
+        <!-- Ghép phòng Online P2P (Tối đa 2 máy, mỗi máy 1–3 người = 6 người) -->
+        <section class="online-bar" id="onlineBar">
+          <div class="online-left">
+            <span class="online-badge" id="onlineRoleBadge">📴 OFFLINE 1 MÁY</span>
+            <span class="online-status" id="onlineStatusText">Ghép 2 máy khác mạng (mỗi máy 1–3 người, tổng tối đa 6 người)</span>
+          </div>
+          <div class="online-controls" id="onlineOfflineCtrls">
+            <button id="btnCreateRoom" class="btn btn-chip btn-online-create">🌐 Tạo Phòng Online</button>
+            <div class="join-group">
+              <input id="inpRoomCode" class="room-input" type="text" maxlength="8" placeholder="Mã phòng..." autocomplete="off" />
+              <button id="btnJoinRoom" class="btn btn-chip btn-online-join">🔗 Vào Phòng</button>
+            </div>
+          </div>
+          <div class="online-controls hidden" id="onlineRoomCtrls">
+            <div class="room-code-box">
+              <span>MÃ PHÒNG:</span>
+              <strong id="roomCodeText">-----</strong>
+              <button id="btnCopyRoom" class="room-copy-btn" title="Copy mã phòng">📋 Copy</button>
+            </div>
+            <span class="net-ping-tag" id="lobbyPingTag">🟢 Sẵn sàng</span>
+            <button id="btnLeaveRoom" class="btn btn-chip btn-danger-outline">✕ Rời Phòng</button>
+          </div>
+        </section>
+
+        <!-- Chọn số lượng người chơi -->
+        <section class="pcount-bar">
+          <span class="pcount-label" id="pcountLabel">👥 CHẾ ĐỘ NGƯỜI CHƠI:</span>
+          <div class="pcount-btns" id="pcountBtns">
+            <button class="pcount-btn" data-pcount="1">1 NGƯỜI</button>
+            <button class="pcount-btn" data-pcount="2">2 NGƯỜI</button>
+            <button class="pcount-btn active" data-pcount="3">3 NGƯỜI</button>
+            <button class="pcount-btn" data-pcount="4" id="btnPcount4">4 NGƯỜI</button>
+          </div>
+          <button id="btnFillBots" class="btn btn-chip">🤖 Lấp Bot các ghế trống</button>
+        </section>
+
+        <!-- Chọn nhân vật & Người chơi / Bot cho P1..P4 -->
+        <section class="players-setup" id="playersSetup">
+          <!-- Render động từ JS -->
+        </section>
+
+        <!-- Thanh nút hành động -->
+        <footer class="lobby-actions">
+          <button id="btnOpenKeybinds" class="btn btn-secondary">⌨️ GÁN PHÍM &amp; TEST BÀN PHÍM</button>
+          <button id="btnLobbyMute" class="btn btn-ghost">🔊 Âm thanh: BẬT</button>
+          <button id="btnStartGame" class="btn btn-primary">▶ VÀO TRẬN NGAY</button>
+        </footer>
+
+        <div class="lobby-hint">
+          Mẹo: Bấm nút trên từng thẻ để đổi <strong>Người / Bot / Tắt</strong>. Nếu 4 người chơi chung 1 laptop không Numpad, vào <strong>Gán Phím → Preset 4P Laptop</strong> (hoặc cắm thêm Tay cầm USB)!
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL GÁN PHÍM & KIỂM TRA ANTI-GHOSTING -->
+    <div id="keybindModal" class="screen-overlay modal-screen hidden">
+      <div class="modal-card keybind-card">
+        <div class="modal-header">
+          <div>
+            <h2>⌨️ GÁN PHÍM ĐIỀU KHIỂN (1–4 NGƯỜI CHƠI)</h2>
+            <p class="modal-sub">Dùng mã phím vật lý (<code>event.code</code>) — miễn nhiễm lỗi gõ tiếng Việt Unikey/Telex. Hỗ trợ tự động cả Tay cầm (Gamepad 1–4)!</p>
+          </div>
+          <button id="btnCloseKeybinds" class="close-btn">✕</button>
+        </div>
+
+        <div class="preset-bar">
+          <button class="btn btn-chip" id="btnPresetLaptop">💻 Preset 1–3P Quen Tay (WASD / IJKL / ↑↓←→)</button>
+          <button class="btn btn-chip" id="btnPresetLaptop4p">🔥 Preset 4P Laptop Không Numpad (WASD / TFGH / IJKL / ↑↓←→)</button>
+          <button class="btn btn-chip" id="btnPresetFullsize">🖥️ Preset Fullsize Có Numpad</button>
+          <button class="btn btn-chip btn-danger-outline" id="btnResetKeybinds">↺ Khôi phục mặc định</button>
+        </div>
+
+        <div id="keybindStatus" class="keybind-status">Click vào bất kỳ ô phím nào rồi bấm phím mới để gán. Nhấn <strong>ESC</strong> để hủy.</div>
+
+        <div class="keybind-grid" id="keybindGrid">
+          <!-- Render động từ JS -->
+        </div>
+
+        <!-- Thanh test nhận nhiều phím cùng lúc -->
+        <div class="ghost-test-box">
+          <div class="ghost-test-head">
+            <span class="ghost-title">🧪 Test Phím Trực Tiếp (Chống Ghosting / Kẹt mạch)</span>
+            <span class="ghost-count" id="ghostCount">Đang giữ: 0 phím</span>
+          </div>
+          <div class="ghost-keys" id="ghostKeys">
+            <span class="ghost-empty">Bấm giữ nhiều phím của P1, P2, P3 cùng lúc để kiểm tra bàn phím...</span>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button id="btnSaveCloseKeybinds" class="btn btn-primary">✓ XONG &amp; LƯU</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MÀN HÌNH PAUSE -->
+    <div id="pauseModal" class="screen-overlay modal-screen hidden">
+      <div class="modal-card pause-card">
+        <h2>⏸ TẠM DỪNG</h2>
+        <div class="pause-actions">
+          <button id="btnResume" class="btn btn-primary">▶ TIẾP TỤC</button>
+          <button id="btnPauseKeybinds" class="btn btn-secondary">⌨️ CHỈNH PHÍM</button>
+          <button id="btnRestartMatch" class="btn btn-secondary">🔄 ĐẤU LẠI</button>
+          <button id="btnBackToLobby" class="btn btn-ghost">🏠 VỀ SẢNH CHÍNH</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MÀN HÌNH CHỌN NÂNG CẤP ĐỘI (CO-OP ENDLESS) -->
+    <div id="upgradeModal" class="screen-overlay modal-screen hidden">
+      <div class="modal-card upgrade-card">
+        <div class="result-kicker" id="upgradeKicker">HOÀN TẤT WAVE</div>
+        <h2 class="upgrade-title">⚡ CHỌN NÂNG CẤP ĐỒNG MINH (MỖI 2 WAVE)</h2>
+        <div class="modal-sub">Phím <strong>Trái / Phải</strong> chọn • <strong>Đánh</strong> chốt • <strong>Skill</strong> đổi lại 3 thẻ mới (1 lần/lượt) hoặc click chuột!</div>
+        <div class="upgrade-grid" id="upgradeGrid"></div>
+      </div>
+    </div>
+
+    <!-- MÀN HÌNH KẾT THÚC / VINH DANH MVP -->
+    <div id="resultModal" class="screen-overlay modal-screen hidden">
+      <div class="modal-card result-card">
+        <div class="result-kicker" id="resultKicker">KẾT THÚC TRẬN ĐẤU</div>
+        <h2 class="result-title" id="resultTitle">P1 VÔ ĐỊCH!</h2>
+        <div class="result-sub" id="resultSub">Bảng vinh danh chiến tích</div>
+        <div class="result-stats" id="resultStats">
+          <!-- Render động từ JS -->
+        </div>
+        <div class="result-actions">
+          <button id="btnPlayAgain" class="btn btn-primary">⚔️ TÁI ĐẤU NGAY</button>
+          <button id="btnResultLobby" class="btn btn-secondary">🏠 VỀ SẢNH CHỌN CHẾ ĐỘ</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Nạp tuần tự không dùng ES Module để mở trực tiếp file:// vẫn chạy mượt -->
+  <script defer src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script defer src="js/audio.js"></script>
+  <script defer src="js/input.js"></script>
+  <script defer src="js/vfx.js"></script>
+  <script defer src="js/entities.js"></script>
+  <script defer src="js/net.js"></script>
+  <script defer src="js/game.js"></script>
+</body>
+</html>
