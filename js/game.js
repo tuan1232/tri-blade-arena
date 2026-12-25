@@ -481,10 +481,11 @@
         if (net.isHost()) {
           badge.className = "online-badge host";
           badge.textContent = "👑 CHỦ PHÒNG ONLINE";
+          const modeTag = net.isDirectP2P() ? "⚡P2P" : "🌐Relay";
           pingTag.textContent =
             net.clients.size === 0
               ? "🟡 Chờ máy bạn..."
-              : `🟢 ${1 + net.clients.size} máy • ${net.pingMs > 0 ? net.pingMs + "ms" : "OK"}`;
+              : `🟢 ${1 + net.clients.size} máy (${modeTag}${net.pingMs > 0 ? " " + net.pingMs + "ms" : ""})`;
           if (startBtn) {
             startBtn.disabled = false;
             startBtn.textContent = "▶ BẮT ĐẦU PHÒNG ONLINE";
@@ -497,7 +498,8 @@
         } else {
           badge.className = "online-badge client";
           badge.textContent = "🌐 KHÁCH ĐÃ GHÉP";
-          pingTag.textContent = net.pingMs > 0 ? `🟢 Ping ${net.pingMs}ms` : "🟢 Đã nối P2P";
+          const modeTag = net.isDirectP2P() ? "⚡P2P" : "🌐Relay";
+          pingTag.textContent = net.pingMs > 0 ? `🟢 ${modeTag} ${net.pingMs}ms` : `🟢 Đã nối (${modeTag})`;
           if (startBtn) {
             startBtn.disabled = true;
             startBtn.textContent = "⏳ CHỜ CHỦ PHÒNG BẮT ĐẦU...";
@@ -1754,7 +1756,8 @@
         if (pingEl) {
           if (net.isOnline()) {
             pingEl.classList.remove("hidden");
-            pingEl.textContent = net.pingMs > 0 ? `🟢 ${net.pingMs}ms` : "🟢 P2P";
+            const modeTag = net.isDirectP2P() ? "⚡P2P" : "🌐Relay";
+            pingEl.textContent = net.pingMs > 0 ? `${modeTag} ${net.pingMs}ms` : modeTag;
           } else {
             pingEl.classList.add("hidden");
           }
@@ -1804,7 +1807,8 @@
         }
         if (net.isHost()) {
           this.netSnapTimer += rawDt;
-          if (this.netSnapTimer >= 0.033) {
+          const snapInterval = net.isDirectP2P() ? 0.033 : 0.042;
+          if (this.netSnapTimer >= snapInterval) {
             this.netSnapTimer = 0;
             this._broadcastSnapshot();
           }

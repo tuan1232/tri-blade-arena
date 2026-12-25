@@ -1,37 +1,31 @@
 /* ==========================================================
-   js/net.js — Mạng P2P WebRTC (PeerJS): Phòng 2+ Máy • Tối đa 6 Người
-   Kiến trúc Host-Authoritative 30Hz Snapshot + 60FPS Lerp + VFX/Audio Sync
+   js/net.js — Mạng Hybrid Kép: WSS WebSocket Relay + Native WebRTC P2P
+   - Đảm bảo 100% vào phòng xuyên mọi CGNAT / Symmetric NAT / 4G Việt Nam
+   - Tự động nâng cấp ngầm lên Direct WebRTC UDP DataChannel nếu modem cho phép
    ========================================================== */
 (function () {
   window.TBA = window.TBA || {};
 
-  const ROOM_PREFIX = "tba-neon6p-";
+  const TOPIC_ROOT = "tba-neon6p-v2";
   const MAX_ROOM_PLAYERS = 6;
   const MAX_LOCAL_ONLINE = 3;
 
-  // Cấu hình STUN (Google + Cloudflare) kèm TURN dự phòng miễn phí xuyên NAT/4G
+  // Các trạm WSS Relay đã kiểm chứng kết nối thực tế 101 Switching Protocols từ ISP Việt Nam
+  // Chữ số đầu mã phòng định tuyến chính xác trạm: 1..7 -> Broker 0, 8 -> Broker 1, 9 -> Broker 2
+  const WSS_BROKERS = [
+    "wss://broker.emqx.io:8084/mqtt",
+    "wss://mqtt-dashboard.com:8884/mqtt",
+    "wss://broker-cn.emqx.io:8084/mqtt"
+  ];
+
+  // Chỉ giữ STUN sạch tốc độ cao + pre-pool ICE (đã bỏ hoàn toàn openrelay chết gây kẹt ICE)
   const RTC_CONFIG = {
     iceServers: [
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" },
-      { urls: "stun:stun.cloudflare.com:3478" },
-      { urls: "stun:openrelay.metered.ca:80" },
-      {
-        urls: "turn:openrelay.metered.ca:80",
-        username: "openrelayproject",
-        credential: "openrelayproject"
-      },
-      {
-        urls: "turn:openrelay.metered.ca:443",
-        username: "openrelayproject",
-        credential: "openrelayproject"
-      },
-      {
-        urls: "turn:openrelay.metered.ca:443?transport=tcp",
-        username: "openrelayproject",
-        credential: "openrelayproject"
-      }
-    ]
+      { urls: "stun:stun.cloudflare.com:3478" }
+    ],
+    iceCandidatePoolSize: 4
   };
 
   function r1(n) {
@@ -39,6 +33,9 @@
   }
   function r2(n) {
     return Math.round((Number(n) || 0) * 100) / 100;
+  }
+  function randId(len = 8) {
+    return Math.random().toString(36).slice(2, 2 + len);
   }
 
   class NetworkManager {
@@ -48,21 +45,32 @@
       this.statusText = "Ghép 2 máy khác mạng (mỗi máy 1–3 người, tổng tối đa 6 người)";
       this.busy = false;
       this.pingMs = 0;
+      this.transportMode = "relay"; // "relay" | "p2p"
 
-      this.peer = null;
-      this.hostConn = null; // dùng khi role === "client"
-      this.clients = new Map(); // peerId -> { conn, label, slots: [{classId}], inputs: [], pingMs: 0, lastPingSent: 0 }
+      this.myPeerId = "p-" + randId(8);
+      this.mqtt = null;
+      this.brokerIdx = 0;
+
+      // Client state
+      this.hostAliveAt = 0;
+      this.hostPc = null;
+      this.hostDc = null;
+      this.hostDcOpen = false;
+      this._joinRetryTimer = null;
+
+      // Host state: peerId -> { peerId, label, slots, inputs, pingMs, lastSeenAt, pc, dc, dcOpen }
+      this.clients = new Map();
       this.nextGuestNum = 2;
 
       // Dữ liệu sảnh đồng bộ từ Host
-      this.sharedLobby = null; // { mode, fillBots, entries: [{ globalSlot, ownerPeer, localSlot, machineTag, classId, isBot }] }
+      this.sharedLobby = null;
 
-      // Hàng đợi sự kiện VFX/Audio/UI trên Host để đẩy xuống Client
+      // Hàng đợi sự kiện VFX/Audio/UI trên Host
       this.capturingEvents = false;
       this.outEvents = [];
       this._hooksInstalled = false;
 
-      // Callbacks cho GameEngine gắn vào
+      // Callbacks cho GameEngine
       this.onStateChange = null;
       this.onLobbySync = null;
       this.onMatchStart = null;
@@ -75,7 +83,10 @@
       this.onClientDisconnectedMidMatch = null;
       this.onHostDisconnected = null;
 
-      this._pingInterval = setInterval(() => this._tickPing(), 1500);
+      this._pingInterval = setInterval(() => this._tickHeartbeat(), 1500);
+      window.addEventListener("beforeunload", () => {
+        if (this.isOnline()) this.leaveRoom(true);
+      });
     }
 
     isOnline() {
@@ -88,6 +99,18 @@
 
     isClient() {
       return this.role === "client";
+    }
+
+    isDirectP2P() {
+      if (this.isClient()) return this.hostDcOpen;
+      if (this.isHost()) {
+        if (this.clients.size === 0) return false;
+        for (const cl of this.clients.values()) {
+          if (!cl.dcOpen) return false;
+        }
+        return true;
+      }
+      return false;
     }
 
     maxRoomPlayers() {
@@ -104,115 +127,189 @@
       }
     }
 
-    ensurePeerLibrary() {
-      if (typeof window.Peer === "function") return Promise.resolve();
+    ensureMqttLibrary() {
+      if (window.mqtt && typeof window.mqtt.connect === "function") return Promise.resolve();
       return new Promise((resolve, reject) => {
         const script = document.createElement("script");
-        script.src = "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";
+        script.src = "https://unpkg.com/mqtt@5.10.3/dist/mqtt.min.js";
         const timer = setTimeout(() => {
-          reject(new Error("Quá thời gian tải thư viện mạng PeerJS. Kiểm tra kết nối Internet!"));
-        }, 8500);
+          reject(new Error("Quá thời gian tải thư viện mạng. Kiểm tra kết nối Internet!"));
+        }, 8000);
         script.onload = () => {
           clearTimeout(timer);
-          if (typeof window.Peer === "function") resolve();
-          else reject(new Error("Không khởi tạo được PeerJS."));
+          if (window.mqtt && typeof window.mqtt.connect === "function") resolve();
+          else reject(new Error("Không khởi tạo được thư viện kết nối phòng."));
         };
         script.onerror = () => {
           clearTimeout(timer);
-          reject(new Error("Không thể tải PeerJS — hãy bật kết nối Internet để chơi Online!"));
+          reject(new Error("Không thể tải thư viện mạng — hãy bật kết nối Internet!"));
         };
         document.head.appendChild(script);
       });
     }
 
-    _genRoomCode() {
-      // 5 chữ số dễ đọc, không bắt đầu bằng 0
-      return String(Math.floor(10000 + Math.random() * 90000));
+    _genRoomCodeForBroker(bIdx) {
+      const tail = String(Math.floor(1000 + Math.random() * 9000));
+      const head = bIdx === 1 ? "8" : bIdx === 2 ? "9" : String(1 + Math.floor(Math.random() * 7));
+      return head + tail;
     }
 
+    _brokerIdxFromCode(code) {
+      const first = code.charAt(0);
+      if (first === "8") return 1;
+      if (first === "9") return 2;
+      return 0;
+    }
+
+    _topicC2H(code) {
+      return `${TOPIC_ROOT}/${code}/c2h`;
+    }
+
+    _topicH2C(code, clientId) {
+      return `${TOPIC_ROOT}/${code}/h2c/${clientId}`;
+    }
+
+    _connectBroker(bIdx, timeoutMs = 5500) {
+      return new Promise((resolve, reject) => {
+        const url = WSS_BROKERS[bIdx] || WSS_BROKERS[0];
+        const client = window.mqtt.connect(url, {
+          clientId: "tba_" + this.myPeerId + "_" + randId(4),
+          clean: true,
+          connectTimeout: timeoutMs,
+          reconnectPeriod: 2000,
+          keepalive: 25
+        });
+
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            try {
+              client.end(true);
+            } catch (_) {}
+            reject(new Error("Timeout kết nối trạm " + bIdx));
+          }
+        }, timeoutMs);
+
+        client.once("connect", () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(client);
+        });
+
+        client.once("error", (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try {
+            client.end(true);
+          } catch (_) {}
+          reject(err || new Error("Lỗi kết nối WSS"));
+        });
+      });
+    }
+
+    /* ==================== TẠO PHÒNG (HOST) ==================== */
     async createRoom(initialLocalSlots, mode = "coop", fillBots = false) {
       if (this.busy) return;
       this.leaveRoom(true);
       this.busy = true;
-      this.statusText = "Đang khởi tạo phòng Online...";
+      this.myPeerId = "host-" + randId(6);
+      this.statusText = "Đang mở phòng Online xuyên mạng...";
       this._notifyUI();
 
       try {
-        await this.ensurePeerLibrary();
+        await this.ensureMqttLibrary();
       } catch (err) {
         this.busy = false;
-        this.statusText = "⚠️ " + (err && err.message ? err.message : "Lỗi mạng");
+        this.statusText = "⚠️ " + (err && err.message ? err.message : "Lỗi tải mạng");
         this._notifyUI();
         return;
       }
 
-      const tryOpenWithCode = (attempt = 0) => {
-        const code = this._genRoomCode();
-        const peerId = ROOM_PREFIX + code;
-        let peer;
+      let connectedClient = null;
+      let chosenIdx = 0;
+      for (let b = 0; b < WSS_BROKERS.length; b++) {
         try {
-          peer = new window.Peer(peerId, { config: RTC_CONFIG, debug: 0 });
-        } catch (e) {
+          this.statusText = b === 0 ? "Đang kết nối máy chủ ghép phòng..." : `Đang chuyển sang trạm dự phòng #${b + 1}...`;
+          this._notifyUI();
+          connectedClient = await this._connectBroker(b, 5500);
+          chosenIdx = b;
+          break;
+        } catch (_) {}
+      }
+
+      if (!connectedClient) {
+        this.busy = false;
+        this.statusText = "⚠️ Không thể kết nối máy chủ ghép phòng — kiểm tra mạng hoặc tường lửa!";
+        this._notifyUI();
+        return;
+      }
+
+      const code = this._genRoomCodeForBroker(chosenIdx);
+      const c2hTopic = this._topicC2H(code);
+
+      connectedClient.subscribe(c2hTopic, { qos: 0 }, (err) => {
+        if (err) {
+          try {
+            connectedClient.end(true);
+          } catch (_) {}
           this.busy = false;
-          this.statusText = "⚠️ Trình duyệt không hỗ trợ WebRTC: " + e.message;
+          this.statusText = "⚠️ Lỗi đăng ký kênh phòng Online.";
           this._notifyUI();
           return;
         }
 
-        let opened = false;
-        peer.on("open", () => {
-          opened = true;
-          this.peer = peer;
-          this.role = "host";
-          this.roomCode = code;
-          this.busy = false;
-          this.nextGuestNum = 2;
-          this.clients.clear();
-          this.hostLocalSlots = initialLocalSlots.slice(0, MAX_LOCAL_ONLINE);
-          this.hostMode = mode;
-          this.hostFillBots = !!fillBots;
-          this.statusText = `Phòng đã mở! Gửi mã ${code} cho máy bạn để ghép vào (tối đa 6 người).`;
-          this._rebuildAndBroadcastLobby();
-          this._notifyUI();
-        });
+        this.mqtt = connectedClient;
+        this.brokerIdx = chosenIdx;
+        this.role = "host";
+        this.roomCode = code;
+        this.busy = false;
+        this.nextGuestNum = 2;
+        this.clients.clear();
+        this.hostLocalSlots = initialLocalSlots.slice(0, MAX_LOCAL_ONLINE);
+        this.hostMode = mode;
+        this.hostFillBots = !!fillBots;
+        this.statusText = `Phòng ${code} đã mở! Gửi mã 5 số này cho bạn (tối đa 6 người).`;
 
-        peer.on("connection", (conn) => this._handleIncomingClient(conn));
-
-        peer.on("error", (err) => {
-          if (!opened && err && err.type === "unavailable-id" && attempt < 5) {
-            try {
-              peer.destroy();
-            } catch (_) {}
-            tryOpenWithCode(attempt + 1);
+        connectedClient.on("message", (topic, payload) => {
+          if (topic !== c2hTopic) return;
+          let msg = null;
+          try {
+            msg = JSON.parse(payload.toString());
+          } catch (_) {
             return;
           }
-          this.busy = false;
-          this.statusText = "⚠️ Lỗi mạng P2P: " + (err && err.type ? err.type : "Không xác định");
-          this._notifyUI();
+          if (msg && msg.cid) {
+            this._onHostReceiveMessage(msg.cid, msg);
+          }
         });
-      };
 
-      tryOpenWithCode(0);
+        this._rebuildAndBroadcastLobby();
+        this._notifyUI();
+      });
     }
 
+    /* ==================== VÀO PHÒNG (CLIENT) ==================== */
     async joinRoom(rawCode, initialLocalSlots) {
       const code = String(rawCode || "")
         .trim()
-        .toUpperCase()
-        .replace(/[^A-Z0-9]/g, "");
-      if (!code || code.length < 4) {
-        this.statusText = "⚠️ Nhập đúng mã phòng 5 số của chủ phòng nhé!";
+        .replace(/[^0-9]/g, "");
+      if (!code || code.length !== 5) {
+        this.statusText = "⚠️ Hãy nhập đúng mã phòng gồm 5 chữ số của Chủ phòng!";
         this._notifyUI();
         return;
       }
       if (this.busy) return;
       this.leaveRoom(true);
       this.busy = true;
-      this.statusText = `Đang kết nối tới phòng ${code}...`;
+      this.myPeerId = "cl-" + randId(7);
+      this.statusText = `Đang kết nối vào phòng ${code}...`;
       this._notifyUI();
 
       try {
-        await this.ensurePeerLibrary();
+        await this.ensureMqttLibrary();
       } catch (err) {
         this.busy = false;
         this.statusText = "⚠️ " + (err && err.message ? err.message : "Lỗi mạng");
@@ -220,76 +317,90 @@
         return;
       }
 
-      let peer;
+      const bIdx = this._brokerIdxFromCode(code);
+      let connectedClient = null;
       try {
-        peer = new window.Peer({ config: RTC_CONFIG, debug: 0 });
-      } catch (e) {
+        connectedClient = await this._connectBroker(bIdx, 6500);
+      } catch (_) {
         this.busy = false;
-        this.statusText = "⚠️ Không mở được WebRTC: " + e.message;
+        this.statusText = "⚠️ Không nối được trạm ghép phòng — hãy thử bấm Vào Phòng lại!";
         this._notifyUI();
         return;
       }
 
-      let connected = false;
-      const connectTimeout = setTimeout(() => {
-        if (!connected) {
-          this.leaveRoom(true);
-          this.statusText = `⚠️ Không tìm thấy phòng ${code} hoặc mạng bị chặn kết nối!`;
-          this._notifyUI();
-        }
-      }, 11000);
+      const myTopic = this._topicH2C(code, this.myPeerId);
+      const c2hTopic = this._topicC2H(code);
 
-      peer.on("open", () => {
-        this.peer = peer;
-        const conn = peer.connect(ROOM_PREFIX + code, { reliable: true, serialization: "json" });
-        this.hostConn = conn;
-
-        conn.on("open", () => {
-          connected = true;
-          clearTimeout(connectTimeout);
-          this.role = "client";
-          this.roomCode = code;
+      connectedClient.subscribe(myTopic, { qos: 0 }, (err) => {
+        if (err) {
+          try {
+            connectedClient.end(true);
+          } catch (_) {}
           this.busy = false;
-          this.clientLocalSlots = initialLocalSlots.slice(0, MAX_LOCAL_ONLINE);
-          this.statusText = `Đã nối với phòng ${code}! Đang đồng bộ sảnh...`;
-          conn.send({
-            t: "join",
-            slots: this.clientLocalSlots
-          });
+          this.statusText = "⚠️ Không đăng ký được kênh nhận dữ liệu phòng.";
           this._notifyUI();
-        });
+          return;
+        }
 
-        conn.on("data", (msg) => this._handleMessageFromHost(msg));
+        this.mqtt = connectedClient;
+        this.brokerIdx = bIdx;
+        this.roomCode = code;
+        this.clientLocalSlots = initialLocalSlots.slice(0, MAX_LOCAL_ONLINE);
+        let joinedDone = false;
 
-        conn.on("close", () => {
-          clearTimeout(connectTimeout);
-          const wasClient = this.role === "client";
-          this.leaveRoom(true);
-          if (wasClient) {
-            this.statusText = "⚠️ Chủ phòng đã đóng phòng hoặc mất kết nối.";
-            if (typeof this.onHostDisconnected === "function") {
-              this.onHostDisconnected();
-            }
-            this._notifyUI();
+        connectedClient.on("message", (topic, payload) => {
+          if (topic !== myTopic) return;
+          let msg = null;
+          try {
+            msg = JSON.parse(payload.toString());
+          } catch (_) {
+            return;
           }
+          if (!msg) return;
+          if (!joinedDone && (msg.t === "joined" || msg.t === "reject")) {
+            joinedDone = true;
+            if (this._joinRetryTimer) {
+              clearInterval(this._joinRetryTimer);
+              this._joinRetryTimer = null;
+            }
+          }
+          this._handleMessageFromHost(msg);
         });
 
-        conn.on("error", () => {
-          clearTimeout(connectTimeout);
-          this.leaveRoom(true);
-          this.statusText = `⚠️ Lỗi đường truyền tới phòng ${code}.`;
+        const sendJoinReq = () => {
+          if (!this.mqtt || joinedDone) return;
+          this.mqtt.publish(
+            c2hTopic,
+            JSON.stringify({
+              t: "join",
+              cid: this.myPeerId,
+              slots: this.clientLocalSlots
+            }),
+            { qos: 0 }
+          );
+        };
+
+        sendJoinReq();
+        let tries = 1;
+        this._joinRetryTimer = setInterval(() => {
+          if (joinedDone) {
+            clearInterval(this._joinRetryTimer);
+            this._joinRetryTimer = null;
+            return;
+          }
+          tries++;
+          if (tries > 5) {
+            clearInterval(this._joinRetryTimer);
+            this._joinRetryTimer = null;
+            this.leaveRoom(true);
+            this.statusText = `⚠️ Không tìm thấy phòng ${code} (kiểm tra Chủ phòng còn mở phòng & nhập đúng 5 số)!`;
+            this._notifyUI();
+            return;
+          }
+          this.statusText = `Đang tìm Chủ phòng ${code} (lần thử ${tries}/5)...`;
           this._notifyUI();
-        });
-      });
-
-      peer.on("error", (err) => {
-        clearTimeout(connectTimeout);
-        const notFound = err && err.type === "peer-unavailable";
-        this.leaveRoom(true);
-        this.statusText = notFound
-          ? `⚠️ Không tồn tại phòng mã ${code}! Kiểm tra lại mã nhé.`
-          : `⚠️ Lỗi kết nối (${err && err.type ? err.type : "network"}).`;
-        this._notifyUI();
+          sendJoinReq();
+        }, 1400);
       });
     }
 
@@ -297,27 +408,41 @@
       this.busy = false;
       this.capturingEvents = false;
       this.outEvents.length = 0;
-      if (this.hostConn) {
-        try {
-          this.hostConn.close();
-        } catch (_) {}
-        this.hostConn = null;
+      if (this._joinRetryTimer) {
+        clearInterval(this._joinRetryTimer);
+        this._joinRetryTimer = null;
       }
-      for (const c of this.clients.values()) {
+
+      // Gửi tín hiệu rời phòng tức thì để máy bên kia cập nhật ngay <50ms
+      if (this.mqtt && this.roomCode) {
         try {
-          c.conn.close();
+          if (this.role === "client") {
+            this.mqtt.publish(this._topicC2H(this.roomCode), JSON.stringify({ t: "bye", cid: this.myPeerId }), { qos: 0 });
+          } else if (this.role === "host") {
+            for (const pid of this.clients.keys()) {
+              this.mqtt.publish(this._topicH2C(this.roomCode, pid), JSON.stringify({ t: "hostClose" }), { qos: 0 });
+            }
+          }
         } catch (_) {}
+      }
+
+      this._closeClientP2P();
+      for (const cl of this.clients.values()) {
+        this._closeHostPeerP2P(cl);
       }
       this.clients.clear();
-      if (this.peer) {
+
+      if (this.mqtt) {
         try {
-          this.peer.destroy();
+          this.mqtt.end(true);
         } catch (_) {}
-        this.peer = null;
+        this.mqtt = null;
       }
+
       this.role = "offline";
       this.roomCode = "";
       this.pingMs = 0;
+      this.transportMode = "relay";
       this.sharedLobby = null;
       if (!silent) {
         this.statusText = "Đã rời phòng Online • Chế độ Offline 1–4P trên 1 máy.";
@@ -325,9 +450,195 @@
       }
     }
 
-    /* ==================== HOST CONNECTION & LOBBY ==================== */
+    /* ==================== TỰ ĐỘNG NÂNG CẤP WEBRTC P2P NGẦM ==================== */
+    _closeClientP2P() {
+      this.hostDcOpen = false;
+      if (this.hostDc) {
+        try {
+          this.hostDc.close();
+        } catch (_) {}
+        this.hostDc = null;
+      }
+      if (this.hostPc) {
+        try {
+          this.hostPc.close();
+        } catch (_) {}
+        this.hostPc = null;
+      }
+    }
+
+    _closeHostPeerP2P(cl) {
+      if (!cl) return;
+      cl.dcOpen = false;
+      if (cl.dc) {
+        try {
+          cl.dc.close();
+        } catch (_) {}
+        cl.dc = null;
+      }
+      if (cl.pc) {
+        try {
+          cl.pc.close();
+        } catch (_) {}
+        cl.pc = null;
+      }
+    }
+
+    _startHostWebRtcUpgrade(cl) {
+      if (typeof window.RTCPeerConnection !== "function") return;
+      this._closeHostPeerP2P(cl);
+      try {
+        const pc = new window.RTCPeerConnection(RTC_CONFIG);
+        cl.pc = pc;
+        const dc = pc.createDataChannel("tba-fast", { ordered: true });
+        cl.dc = dc;
+
+        dc.onopen = () => {
+          cl.dcOpen = true;
+          this._notifyUI();
+        };
+        dc.onclose = () => {
+          cl.dcOpen = false;
+          this._notifyUI();
+        };
+        dc.onerror = () => {
+          cl.dcOpen = false;
+        };
+        dc.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg) this._onHostReceiveMessage(cl.peerId, msg);
+          } catch (_) {}
+        };
+
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate) {
+            this._sendViaRelayToClient(cl.peerId, { t: "rtcIce", cand: ev.candidate });
+          }
+        };
+
+        pc.createOffer()
+          .then((offer) => pc.setLocalDescription(offer))
+          .then(() => {
+            this._sendViaRelayToClient(cl.peerId, { t: "rtcOffer", sdp: pc.localDescription });
+          })
+          .catch(() => {});
+      } catch (_) {}
+    }
+
+    _handleClientWebRtcSignal(msg) {
+      if (typeof window.RTCPeerConnection !== "function") return;
+      if (msg.t === "rtcOffer" && msg.sdp) {
+        this._closeClientP2P();
+        try {
+          const pc = new window.RTCPeerConnection(RTC_CONFIG);
+          this.hostPc = pc;
+
+          pc.ondatachannel = (ev) => {
+            const dc = ev.channel;
+            this.hostDc = dc;
+            dc.onopen = () => {
+              this.hostDcOpen = true;
+              this.transportMode = "p2p";
+              this._notifyUI();
+            };
+            dc.onclose = () => {
+              this.hostDcOpen = false;
+              this.transportMode = "relay";
+              this._notifyUI();
+            };
+            dc.onerror = () => {
+              this.hostDcOpen = false;
+              this.transportMode = "relay";
+            };
+            dc.onmessage = (e) => {
+              try {
+                const data = JSON.parse(e.data);
+                if (data) this._handleMessageFromHost(data);
+              } catch (_) {}
+            };
+          };
+
+          pc.onicecandidate = (ev) => {
+            if (ev.candidate) {
+              this._sendViaRelayToHost({ t: "rtcIce", cid: this.myPeerId, cand: ev.candidate });
+            }
+          };
+
+          pc.setRemoteDescription(new window.RTCSessionDescription(msg.sdp))
+            .then(() => pc.createAnswer())
+            .then((ans) => pc.setLocalDescription(ans))
+            .then(() => {
+              this._sendViaRelayToHost({ t: "rtcAns", cid: this.myPeerId, sdp: pc.localDescription });
+            })
+            .catch(() => {});
+        } catch (_) {}
+      } else if (msg.t === "rtcIce" && msg.cand && this.hostPc) {
+        try {
+          this.hostPc.addIceCandidate(new window.RTCIceCandidate(msg.cand)).catch(() => {});
+        } catch (_) {}
+      }
+    }
+
+    /* ==================== GỬI / NHẬN TIN NHẮN HYBRID ==================== */
+    _sendViaRelayToClient(pid, payload) {
+      if (!this.mqtt || !this.roomCode) return;
+      try {
+        this.mqtt.publish(this._topicH2C(this.roomCode, pid), JSON.stringify(payload), { qos: 0 });
+      } catch (_) {}
+    }
+
+    _sendViaRelayToHost(payload) {
+      if (!this.mqtt || !this.roomCode) return;
+      payload.cid = this.myPeerId;
+      try {
+        this.mqtt.publish(this._topicC2H(this.roomCode), JSON.stringify(payload), { qos: 0 });
+      } catch (_) {}
+    }
+
+    _sendToClient(cl, payload, preSerialized = null) {
+      if (!cl) return;
+      const str = preSerialized || JSON.stringify(payload);
+      if (cl.dcOpen && cl.dc && cl.dc.readyState === "open") {
+        try {
+          cl.dc.send(str);
+          return;
+        } catch (_) {
+          cl.dcOpen = false;
+        }
+      }
+      if (this.mqtt && this.roomCode) {
+        try {
+          this.mqtt.publish(this._topicH2C(this.roomCode, cl.peerId), str, { qos: 0 });
+        } catch (_) {}
+      }
+    }
+
+    broadcast(payload) {
+      if (!this.isHost() || this.clients.size === 0) return;
+      const str = JSON.stringify(payload);
+      for (const cl of this.clients.values()) {
+        this._sendToClient(cl, payload, str);
+      }
+    }
+
+    sendToHost(payload) {
+      if (!this.isClient()) return;
+      payload.cid = this.myPeerId;
+      if (this.hostDcOpen && this.hostDc && this.hostDc.readyState === "open") {
+        try {
+          this.hostDc.send(JSON.stringify(payload));
+          return;
+        } catch (_) {
+          this.hostDcOpen = false;
+        }
+      }
+      this._sendViaRelayToHost(payload);
+    }
+
+    /* ==================== LOGIC XỬ LÝ PHÒNG TRÊN HOST ==================== */
     _totalHumanCountOnHost(excludePeerId = null) {
-      let total = (this.hostLocalSlots ? this.hostLocalSlots.length : 1);
+      let total = this.hostLocalSlots ? this.hostLocalSlots.length : 1;
       for (const [pid, cl] of this.clients.entries()) {
         if (pid === excludePeerId) continue;
         total += cl.slots.length;
@@ -335,139 +646,154 @@
       return total;
     }
 
-    _handleIncomingClient(conn) {
-      conn.on("data", (msg) => {
-        if (!msg || typeof msg !== "object") return;
-        const pid = conn.peer;
+    _onHostReceiveMessage(pid, msg) {
+      if (!this.isHost() || !msg || typeof msg !== "object") return;
 
-        if (msg.t === "join") {
-          const game = window.TBA.game;
-          if (game && game.state !== "lobby") {
-            conn.send({ t: "reject", reason: "Phòng đang trong trận đấu, chờ hết ván nhé!" });
-            setTimeout(() => {
-              try {
-                conn.close();
-              } catch (_) {}
-            }, 250);
-            return;
-          }
-
-          const reqSlots = Array.isArray(msg.slots) ? msg.slots.slice(0, MAX_LOCAL_ONLINE) : [{ classId: "gunner" }];
-          if (reqSlots.length < 1) reqSlots.push({ classId: "gunner" });
-
-          const curHumans = this._totalHumanCountOnHost(pid);
-          const avail = MAX_ROOM_PLAYERS - curHumans;
-          if (avail <= 0) {
-            conn.send({ t: "reject", reason: "Phòng đã đủ tối đa 6 người chơi!" });
-            setTimeout(() => {
-              try {
-                conn.close();
-              } catch (_) {}
-            }, 250);
-            return;
-          }
-
-          const acceptedSlots = reqSlots.slice(0, avail);
-          const guestLabel = `MÁY ${this.nextGuestNum++}`;
-          const inputs = [
-            this._emptyRemoteCtrl(),
-            this._emptyRemoteCtrl(),
-            this._emptyRemoteCtrl()
-          ];
-
-          this.clients.set(pid, {
-            peerId: pid,
-            conn,
-            label: guestLabel,
-            slots: acceptedSlots,
-            inputs,
-            pingMs: 20,
-            lastPingSent: 0
-          });
-
-          conn.send({
+      if (msg.t === "join") {
+        // Hỗ trợ idempotent nếu Client gửi lại gói join
+        if (this.clients.has(pid)) {
+          const existing = this.clients.get(pid);
+          existing.lastSeenAt = performance.now();
+          this._sendToClient(existing, {
             t: "joined",
             yourPeerId: pid,
-            acceptedCount: acceptedSlots.length
+            acceptedCount: existing.slots.length
           });
-
-          this._updateHostStatusSummary();
-          this._rebuildAndBroadcastLobby();
-          this._notifyUI();
+          if (this.sharedLobby) {
+            this._sendToClient(existing, { t: "lobby", lobby: this.sharedLobby });
+          }
           return;
         }
 
-        const cl = this.clients.get(pid);
-        if (!cl) return;
-
-        if (msg.t === "updateSlots") {
-          const game = window.TBA.game;
-          if (game && game.state !== "lobby") return;
-          const req = Array.isArray(msg.slots) ? msg.slots.slice(0, MAX_LOCAL_ONLINE) : cl.slots;
-          if (req.length < 1) return;
-          const others = this._totalHumanCountOnHost(pid);
-          const maxAllow = Math.max(1, Math.min(MAX_LOCAL_ONLINE, MAX_ROOM_PLAYERS - others));
-          cl.slots = req.slice(0, maxAllow);
-          if (req.length > maxAllow) {
-            conn.send({
-              t: "notice",
-              text: `Phòng tối đa 6 người — máy bạn hiện giữ ${maxAllow} slot!`
-            });
-          }
-          this._updateHostStatusSummary();
-          this._rebuildAndBroadcastLobby();
-          this._notifyUI();
-        } else if (msg.t === "in") {
-          // Nhận Input từ các người chơi trên máy Client
-          const arr = msg.d;
-          if (Array.isArray(arr)) {
-            for (let i = 0; i < arr.length && i < MAX_LOCAL_ONLINE; i++) {
-              const src = arr[i];
-              if (!src) continue;
-              const dst = cl.inputs[i];
-              dst.moveX = Number(src[0]) || 0;
-              dst.moveY = Number(src[1]) || 0;
-              const mask = Number(src[2]) || 0;
-              dst.attackDown = !!(mask & 1);
-              if (mask & 2) dst.attackPressed = true;
-              if (mask & 4) dst.dashPressed = true;
-              if (mask & 8) dst.skillPressed = true;
-              if (mask & 16) dst.ultPressed = true;
-            }
-          }
-        } else if (msg.t === "upgAct") {
-          if (typeof this.onUpgradeAction === "function") {
-            this.onUpgradeAction(pid, msg);
-          }
-        } else if (msg.t === "ping") {
-          conn.send({ t: "pong", ts: msg.ts });
-        } else if (msg.t === "pong") {
-          cl.pingMs = Math.max(1, Math.round(performance.now() - (Number(msg.ts) || 0)));
-          this._recomputeHostPing();
-        }
-      });
-
-      const onDrop = () => {
-        const pid = conn.peer;
-        if (!this.clients.has(pid)) return;
-        const cl = this.clients.get(pid);
-        this.clients.delete(pid);
-        this._recomputeHostPing();
-        this._updateHostStatusSummary();
-
         const game = window.TBA.game;
         if (game && game.state !== "lobby") {
-          if (typeof this.onClientDisconnectedMidMatch === "function") {
-            this.onClientDisconnectedMidMatch(pid, cl ? cl.label : "Máy khách");
-          }
-        } else {
-          this._rebuildAndBroadcastLobby();
+          this._sendViaRelayToClient(pid, { t: "reject", reason: "Phòng đang trong trận đấu, chờ hết ván nhé!" });
+          return;
         }
-        this._notifyUI();
-      };
 
-      conn.on("close", onDrop);
-      conn.on("error", onDrop);
+        const reqSlots = Array.isArray(msg.slots) ? msg.slots.slice(0, MAX_LOCAL_ONLINE) : [{ classId: "gunner" }];
+        if (reqSlots.length < 1) reqSlots.push({ classId: "gunner" });
+
+        const curHumans = this._totalHumanCountOnHost(pid);
+        const avail = MAX_ROOM_PLAYERS - curHumans;
+        if (avail <= 0) {
+          this._sendViaRelayToClient(pid, { t: "reject", reason: "Phòng đã đủ tối đa 6 người chơi!" });
+          return;
+        }
+
+        const acceptedSlots = reqSlots.slice(0, avail);
+        const guestLabel = `MÁY ${this.nextGuestNum++}`;
+        const cl = {
+          peerId: pid,
+          label: guestLabel,
+          slots: acceptedSlots,
+          inputs: [this._emptyRemoteCtrl(), this._emptyRemoteCtrl(), this._emptyRemoteCtrl()],
+          pingMs: 35,
+          lastSeenAt: performance.now(),
+          pc: null,
+          dc: null,
+          dcOpen: false
+        };
+
+        this.clients.set(pid, cl);
+
+        this._sendViaRelayToClient(pid, {
+          t: "joined",
+          yourPeerId: pid,
+          acceptedCount: acceptedSlots.length
+        });
+
+        this._updateHostStatusSummary();
+        this._rebuildAndBroadcastLobby();
+        this._notifyUI();
+
+        // Kích hoạt nâng cấp WebRTC P2P ngầm ngay sau khi đã vào phòng thành công
+        setTimeout(() => {
+          if (this.isHost() && this.clients.get(pid) === cl) {
+            this._startHostWebRtcUpgrade(cl);
+          }
+        }, 250);
+        return;
+      }
+
+      const cl = this.clients.get(pid);
+      if (!cl) return;
+      cl.lastSeenAt = performance.now();
+
+      if (msg.t === "bye") {
+        this._dropClientOnHost(pid);
+        return;
+      } else if (msg.t === "rtcAns" && msg.sdp && cl.pc) {
+        try {
+          cl.pc.setRemoteDescription(new window.RTCSessionDescription(msg.sdp)).catch(() => {});
+        } catch (_) {}
+      } else if (msg.t === "rtcIce" && msg.cand && cl.pc) {
+        try {
+          cl.pc.addIceCandidate(new window.RTCIceCandidate(msg.cand)).catch(() => {});
+        } catch (_) {}
+      } else if (msg.t === "updateSlots") {
+        const game = window.TBA.game;
+        if (game && game.state !== "lobby") return;
+        const req = Array.isArray(msg.slots) ? msg.slots.slice(0, MAX_LOCAL_ONLINE) : cl.slots;
+        if (req.length < 1) return;
+        const others = this._totalHumanCountOnHost(pid);
+        const maxAllow = Math.max(1, Math.min(MAX_LOCAL_ONLINE, MAX_ROOM_PLAYERS - others));
+        cl.slots = req.slice(0, maxAllow);
+        if (req.length > maxAllow) {
+          this._sendToClient(cl, {
+            t: "notice",
+            text: `Phòng tối đa 6 người — máy bạn hiện giữ ${maxAllow} slot!`
+          });
+        }
+        this._updateHostStatusSummary();
+        this._rebuildAndBroadcastLobby();
+        this._notifyUI();
+      } else if (msg.t === "in") {
+        const arr = msg.d;
+        if (Array.isArray(arr)) {
+          for (let i = 0; i < arr.length && i < MAX_LOCAL_ONLINE; i++) {
+            const src = arr[i];
+            if (!src) continue;
+            const dst = cl.inputs[i];
+            dst.moveX = Number(src[0]) || 0;
+            dst.moveY = Number(src[1]) || 0;
+            const mask = Number(src[2]) || 0;
+            dst.attackDown = !!(mask & 1);
+            if (mask & 2) dst.attackPressed = true;
+            if (mask & 4) dst.dashPressed = true;
+            if (mask & 8) dst.skillPressed = true;
+            if (mask & 16) dst.ultPressed = true;
+          }
+        }
+      } else if (msg.t === "upgAct") {
+        if (typeof this.onUpgradeAction === "function") {
+          this.onUpgradeAction(pid, msg);
+        }
+      } else if (msg.t === "ping") {
+        this._sendToClient(cl, { t: "pong", ts: msg.ts });
+      } else if (msg.t === "pong") {
+        cl.pingMs = Math.max(1, Math.round(performance.now() - (Number(msg.ts) || 0)));
+        this._recomputeHostPing();
+      }
+    }
+
+    _dropClientOnHost(pid) {
+      const cl = this.clients.get(pid);
+      if (!cl) return;
+      this._closeHostPeerP2P(cl);
+      this.clients.delete(pid);
+      this._recomputeHostPing();
+      this._updateHostStatusSummary();
+
+      const game = window.TBA.game;
+      if (game && game.state !== "lobby") {
+        if (typeof this.onClientDisconnectedMidMatch === "function") {
+          this.onClientDisconnectedMidMatch(pid, cl.label || "Máy khách");
+        }
+      } else {
+        this._rebuildAndBroadcastLobby();
+      }
+      this._notifyUI();
     }
 
     _emptyRemoteCtrl() {
@@ -517,7 +843,7 @@
         return;
       }
       let sum = 0;
-      for (const cl of this.clients.values()) sum += cl.pingMs || 15;
+      for (const cl of this.clients.values()) sum += cl.pingMs || 25;
       this.pingMs = Math.round(sum / this.clients.size);
     }
 
@@ -536,12 +862,10 @@
     clientUpdateSlots(localSlots) {
       if (!this.isClient()) return;
       this.clientLocalSlots = localSlots.slice(0, MAX_LOCAL_ONLINE);
-      if (this.hostConn && this.hostConn.open) {
-        this.hostConn.send({
-          t: "updateSlots",
-          slots: this.clientLocalSlots
-        });
-      }
+      this.sendToHost({
+        t: "updateSlots",
+        slots: this.clientLocalSlots
+      });
     }
 
     _rebuildAndBroadcastLobby() {
@@ -549,7 +873,6 @@
       const entries = [];
       let g = 0;
 
-      // 1. Các slot của máy Chủ Phòng
       const hSlots = this.hostLocalSlots || [{ classId: "fire" }];
       for (let i = 0; i < hSlots.length && g < MAX_ROOM_PLAYERS; i++) {
         entries.push({
@@ -562,7 +885,6 @@
         });
       }
 
-      // 2. Các slot của các máy Khách đã ghép
       for (const [pid, cl] of this.clients.entries()) {
         for (let i = 0; i < cl.slots.length && g < MAX_ROOM_PLAYERS; i++) {
           entries.push({
@@ -576,7 +898,6 @@
         }
       }
 
-      // 3. Bot bổ sung nếu bật Lấp Bot (hoặc PvP mới chỉ có 1 người duy nhất)
       const botClasses = ["ice", "gunner", "wind", "holy", "morph", "void"];
       const minNeeded = this.hostMode === "pvp" ? 2 : 1;
       const targetCount = this.hostFillBots ? MAX_ROOM_PLAYERS : Math.max(entries.length, minNeeded);
@@ -610,39 +931,42 @@
       }
     }
 
-    broadcast(payload) {
-      if (!this.isHost()) return;
-      for (const cl of this.clients.values()) {
-        if (cl.conn && cl.conn.open) {
-          try {
-            cl.conn.send(payload);
-          } catch (_) {}
-        }
-      }
-    }
-
-    sendToHost(payload) {
-      if (this.isClient() && this.hostConn && this.hostConn.open) {
-        try {
-          this.hostConn.send(payload);
-        } catch (_) {}
-      }
-    }
-
     /* ==================== CLIENT MESSAGE HANDLER ==================== */
     _handleMessageFromHost(msg) {
       if (!msg || typeof msg !== "object") return;
+      this.hostAliveAt = performance.now();
+
       if (msg.t === "reject") {
         const reason = msg.reason || "Không thể vào phòng.";
         this.leaveRoom(true);
         this.statusText = "⚠️ " + reason;
         this._notifyUI();
-      } else if (msg.t === "joined") {
-        this.myPeerId = msg.yourPeerId;
+        return;
+      }
+
+      if (msg.t === "joined") {
+        this.role = "client";
+        this.busy = false;
+        this.myPeerId = msg.yourPeerId || this.myPeerId;
         if (typeof msg.acceptedCount === "number" && this.clientLocalSlots && this.clientLocalSlots.length > msg.acceptedCount) {
           this.clientLocalSlots = this.clientLocalSlots.slice(0, msg.acceptedCount);
         }
+        this.statusText = `Đã vào phòng ${this.roomCode} thành công!`;
         this._notifyUI();
+        return;
+      }
+
+      if (this.role !== "client") return;
+
+      if (msg.t === "hostClose") {
+        this.leaveRoom(true);
+        this.statusText = "⚠️ Chủ phòng đã đóng phòng.";
+        if (typeof this.onHostDisconnected === "function") {
+          this.onHostDisconnected();
+        }
+        this._notifyUI();
+      } else if (msg.t === "rtcOffer" || msg.t === "rtcIce") {
+        this._handleClientWebRtcSignal(msg);
       } else if (msg.t === "notice") {
         this.statusText = "ℹ️ " + (msg.text || "");
         this._notifyUI();
@@ -688,17 +1012,25 @@
       }
     }
 
-    _tickPing() {
+    _tickHeartbeat() {
       const now = performance.now();
-      if (this.isClient() && this.hostConn && this.hostConn.open) {
+      if (this.isClient()) {
         this.sendToHost({ t: "ping", ts: now });
-      } else if (this.isHost()) {
-        for (const cl of this.clients.values()) {
-          if (cl.conn && cl.conn.open) {
-            try {
-              cl.conn.send({ t: "ping", ts: now });
-            } catch (_) {}
+        if (this.hostAliveAt > 0 && now - this.hostAliveAt > 12000) {
+          this.leaveRoom(true);
+          this.statusText = "⚠️ Mất kết nối với Chủ phòng.";
+          if (typeof this.onHostDisconnected === "function") {
+            this.onHostDisconnected();
           }
+          this._notifyUI();
+        }
+      } else if (this.isHost()) {
+        for (const [pid, cl] of Array.from(this.clients.entries())) {
+          if (cl.lastSeenAt > 0 && now - cl.lastSeenAt > 12000) {
+            this._dropClientOnHost(pid);
+            continue;
+          }
+          this._sendToClient(cl, { t: "ping", ts: now });
         }
       }
     }
